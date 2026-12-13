@@ -1,0 +1,195 @@
+name: Build Signed APK (小白卡社区签名版)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: '自定义版本号（留空则使用默认版本号）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-signed:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine version metadata
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION_NAME="${GITHUB_REF_NAME#v}"
+            LABEL="${GITHUB_REF_NAME}"
+            IS_TAG="true"
+          elif [[ -n "${{ github.event.inputs.version_name }}" ]]; then
+            VERSION_NAME="${{ github.event.inputs.version_name }}"
+            LABEL="v${VERSION_NAME}"
+            IS_TAG="false"
+          else
+            DEFAULT_VER="$(grep -oP 'versionName\s*=.*"\K[0-9]+\.[0-9]+\.[0-9]+' app/build.gradle.kts | head -n 1 || echo '2.3.0')"
+            SHORT_SHA="${GITHUB_SHA::7}"
+            VERSION_NAME="${DEFAULT_VER}-baika-${SHORT_SHA}"
+            LABEL="v${DEFAULT_VER}-${SHORT_SHA}"
+            IS_TAG="false"
+          fi
+          echo "version_name=${VERSION_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "label=${LABEL}" >> "${GITHUB_OUTPUT}"
+          echo "is_tag=${IS_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Version: ${VERSION_NAME}, Label: ${LABEL}, IsTag: ${IS_TAG}"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Accept Android SDK licenses
+        shell: bash
+        run: |
+          SDK_MANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "${SDK_MANAGER}" ]; then
+            yes | "${SDK_MANAGER}" --licenses >/dev/null 2>&1 || true
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: wrapper
+
+      - name: Build unsigned Release APK
+        shell: bash
+        run: |
+          if [ -x "./gradlew" ]; then
+            ./gradlew :app:assembleRelease -PappVersionName="${{ steps.meta.outputs.version_name }}" --no-daemon
+          else
+            gradle :app:assembleRelease -PappVersionName="${{ steps.meta.outputs.version_name }}" --no-daemon
+          fi
+
+      - name: Download public community keystores
+        shell: bash
+        run: |
+          mkdir -p .ci-keys
+          curl -fsSL -o .ci-keys/9eSIMCommunityKey.jks \
+            https://raw.githubusercontent.com/9esim/9eSIMCommunityKey/main/9eSIMCommunityKey.jks
+          curl -fsSL -o .ci-keys/CommunityKey.jks \
+            https://raw.githubusercontent.com/ShiinaSekiu/CommunityKey/main/CommunityKey.jks
+          ls -lh .ci-keys
+
+      - name: Align and sign APKs (9eSIM + CommunityKey + MultiSign)
+        shell: bash
+        run: |
+          set -euo pipefail
+          LABEL="${{ steps.meta.outputs.label }}"
+          SRC_APK="$(find app/build/outputs/apk/release -maxdepth 1 -name '*-unsigned.apk' | head -n 1)"
+          if [ -z "${SRC_APK}" ]; then
+            SRC_APK="$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)"
+          fi
+          if [ -z "${SRC_APK}" ] || [ ! -f "${SRC_APK}" ]; then
+            echo "::error::Release APK not found under app/build/outputs/apk/release"
+            exit 1
+          fi
+
+          BUILD_TOOLS_DIR="$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          ZIPALIGN="${BUILD_TOOLS_DIR}/zipalign"
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+          echo "Using build-tools: ${BUILD_TOOLS_DIR}"
+
+          mkdir -p signed-artifacts
+          ALIGNED_APK="signed-artifacts/aligned-unsigned.apk"
+          "${ZIPALIGN}" -p -f 4 "${SRC_APK}" "${ALIGNED_APK}"
+
+          # 1) 9eSIM 社区单签版 (SHA-1: D1C0F48B370E74D4EA4770ED4C3CD70A3198D31F)
+          OUT_9ESIM="signed-artifacts/OpenVoWiFi-${LABEL}-9esim-signed.apk"
+          "${APKSIGNER}" sign \
+            --ks .ci-keys/9eSIMCommunityKey.jks \
+            --ks-key-alias key0 \
+            --ks-pass pass:147258369 \
+            --key-pass pass:147258369 \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "${OUT_9ESIM}" \
+            "${ALIGNED_APK}"
+
+          # 2) ShiinaSekiu 社区单签版 (SHA-1: C47350C7BA682B34A3E584A0D58463EA42B1AD73)
+          OUT_COMM="signed-artifacts/OpenVoWiFi-${LABEL}-community-signed.apk"
+          "${APKSIGNER}" sign \
+            --ks .ci-keys/CommunityKey.jks \
+            --ks-key-alias communitykey \
+            --ks-pass pass:CommunityKey \
+            --key-pass pass:CommunityKey \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "${OUT_COMM}" \
+            "${ALIGNED_APK}"
+
+          # 3) 双重社区签名版 (同时携带 9eSIM + ShiinaSekiu 两个证书，优先推荐安装)
+          OUT_MULTI="signed-artifacts/OpenVoWiFi-${LABEL}-multisign.apk"
+          "${APKSIGNER}" sign \
+            --ks .ci-keys/9eSIMCommunityKey.jks \
+            --ks-key-alias key0 \
+            --ks-pass pass:147258369 \
+            --key-pass pass:147258369 \
+            --next-signer \
+            --ks .ci-keys/CommunityKey.jks \
+            --ks-key-alias communitykey \
+            --ks-pass pass:CommunityKey \
+            --key-pass pass:CommunityKey \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled false \
+            --out "${OUT_MULTI}" \
+            "${ALIGNED_APK}"
+
+          rm -f "${ALIGNED_APK}"
+
+          for apk in "${OUT_MULTI}" "${OUT_9ESIM}" "${OUT_COMM}"; do
+            echo "=== Verifying ${apk} ==="
+            "${APKSIGNER}" verify --verbose --print-certs "${apk}"
+          done
+
+          (cd signed-artifacts && sha256sum *.apk > SHA256SUMS.txt)
+          ls -lh signed-artifacts
+
+      - name: Upload signed APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenVoWiFi-signed-${{ steps.meta.outputs.label }}
+          path: signed-artifacts/*
+          retention-days: 30
+
+      - name: Create GitHub Release (on Tag push)
+        if: steps.meta.outputs.is_tag == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          NOTES_FILE="release-notes-signed.md"
+          cat <<'EOF' > "${NOTES_FILE}"
+          ## 小白卡社区签名版说明
+          - **优先推荐安装 `*-multisign.apk`**：同时包含 `9eSIM Community Key` (`D1C0F48B370E74D4EA4770ED4C3CD70A3198D31F`) 与 `ShiinaSekiu Community Key` (`C47350C7BA682B34A3E584A0D58463EA42B1AD73`) 双重签名。
+          - 若部分机型 ROM 对双签 APK 兼容性不佳，请改用单签版本：
+            - `*-9esim-signed.apk`（适配 9eSIM / 蚊子玩卡 / eSIM.gg 等预置 `D1C0F48B...` 的小白卡）
+            - `*-community-signed.apk`（适配预置 `C47350C7...` 的社区小白卡）
+          EOF
+
+          gh release create "${TAG}" \
+            signed-artifacts/*.apk \
+            signed-artifacts/SHA256SUMS.txt \
+            --title "OpenVoWiFi ${TAG} (小白卡签名版)" \
+            --notes-file "${NOTES_FILE}"
