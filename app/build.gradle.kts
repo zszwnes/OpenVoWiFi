@@ -17,8 +17,28 @@ android {
         versionName = (project.findProperty("appVersionName") as? String) ?: "2.3.0"
     }
 
+    signingConfigs {
+        val storeFilePath = (project.findProperty("signingStoreFile") as? String)
+            ?: System.getenv("SIGNING_STORE_FILE")
+        if (!storeFilePath.isNullOrBlank() && file(storeFilePath).exists()) {
+            create("release") {
+                storeFile = file(storeFilePath)
+                storePassword = (project.findProperty("signingStorePassword") as? String)
+                    ?: System.getenv("SIGNING_STORE_PASSWORD")
+                    ?: ""
+                keyAlias = (project.findProperty("signingKeyAlias") as? String)
+                    ?: System.getenv("SIGNING_KEY_ALIAS")
+                    ?: ""
+                keyPassword = (project.findProperty("signingKeyPassword") as? String)
+                    ?: System.getenv("SIGNING_KEY_PASSWORD")
+                    ?: ""
+            }
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = signingConfigs.findByName("release")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

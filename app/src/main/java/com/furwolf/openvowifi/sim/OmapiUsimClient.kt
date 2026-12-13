@@ -103,7 +103,25 @@ class OmapiUsimClient(private val context: Context) : Closeable {
         for (reader in orderedReaders) {
             try {
                 val sess = reader.openSession()
-                val ch = openAppChannel(sess, AID_USIM_PREFIX)
+                val atrHex = HexUtils.bytesToHex(sess.atr)
+                if (atrHex.isNotEmpty()) {
+                    log("ℹ️ ${reader.name} Session 已打开, ATR=$atrHex")
+                }
+
+                // 优先尝试标准 USIM 前缀；若部分小白卡/ROM 不支持部分 AID 匹配，自动回退读取 EF_DIR 完整 AID
+                var discoveredAids: List<ByteArray>? = null
+                var ch = openAppChannel(sess, AID_USIM_PREFIX)
+                if (ch == null) {
+                    discoveredAids = discoverAidsFromEfDir(sess)
+                    val fullUsimAid = discoveredAids.firstOrNull {
+                        HexUtils.bytesToHex(it).startsWith("A0000000871002", ignoreCase = true)
+                    }
+                    if (fullUsimAid != null) {
+                        log("ℹ️ 前缀匹配未命中，改用 EF_DIR 完整 USIM AID: ${HexUtils.bytesToHex(fullUsimAid)}")
+                        ch = openAppChannel(sess, fullUsimAid)
+                    }
+                }
+
                 if (ch != null) {
                     session = sess
                     usimChannel = ch
@@ -114,6 +132,18 @@ class OmapiUsimClient(private val context: Context) : Closeable {
                     isimChannel = try {
                         openAppChannel(sess, AID_ISIM_PREFIX)?.also {
                             log("✅ 检测到独立 ISIM 应用，已打开 ISIM 逻辑通道")
+                        } ?: run {
+                            val aids = discoveredAids ?: discoverAidsFromEfDir(sess)
+                            val fullIsimAid = aids.firstOrNull {
+                                HexUtils.bytesToHex(it).startsWith("A0000000871004", ignoreCase = true)
+                            }
+                            if (fullIsimAid != null) {
+                                openAppChannel(sess, fullIsimAid)?.also {
+                                    log("✅ 通过 EF_DIR 完整 AID 打开 ISIM 逻辑通道: ${HexUtils.bytesToHex(fullIsimAid)}")
+                                }
+                            } else {
+                                null
+                            }
                         }
                     } catch (_: Throwable) {
                         null
@@ -142,8 +172,61 @@ class OmapiUsimClient(private val context: Context) : Closeable {
         } catch (e: SecurityException) {
             throw e
         } catch (_: Throwable) {
-            sess.openLogicalChannel(aid, 0x04.toByte())
+            try {
+                sess.openLogicalChannel(aid, 0x04.toByte())
+            } catch (e: SecurityException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
         }
+    }
+
+    /**
+     * 通过默认通道读取 EF_DIR (2F00)，发现卡片内真实的完整 USIM/ISIM AID（兼容不支持部分 AID 匹配的小白卡）
+     */
+    private fun discoverAidsFromEfDir(sess: Session): List<ByteArray> {
+        val found = mutableListOf<ByteArray>()
+        var ch: Channel? = null
+        try {
+            ch = sess.openLogicalChannel(null) ?: return found
+            val selResp = transmitWithAutoGetResponse(ch, HexUtils.hexToBytes("00A40804022F00"))
+            val sw = HexUtils.getStatusWord(selResp)
+            if (sw == "9000" || sw.startsWith("61")) {
+                for (rec in 1..6) {
+                    val recData = readRecord(ch, rec) ?: break
+                    val aid = extractAidFromEfDirRecord(recData)
+                    if (aid != null) found.add(aid)
+                }
+            }
+        } catch (_: Throwable) {
+        } finally {
+            try { ch?.close() } catch (_: Throwable) {}
+        }
+        return found
+    }
+
+    private fun extractAidFromEfDirRecord(record: ByteArray): ByteArray? {
+        if (record.size < 4) return null
+        var i = 0
+        while (i < record.size - 2) {
+            if (record[i] == 0x61.toByte()) {
+                val tplLen = record[i + 1].toInt() and 0xFF
+                var j = i + 2
+                val tplEnd = minOf(j + tplLen, record.size)
+                while (j < tplEnd - 2) {
+                    val tag = record[j].toInt() and 0xFF
+                    val len = record[j + 1].toInt() and 0xFF
+                    if (tag == 0x4F && j + 2 + len <= tplEnd) {
+                        return record.copyOfRange(j + 2, j + 2 + len)
+                    }
+                    j += 2 + len
+                }
+                break
+            }
+            i++
+        }
+        return null
     }
 
     @Synchronized

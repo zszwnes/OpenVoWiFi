@@ -132,11 +132,15 @@ class SimProbeEngine(private val context: Context) {
             )
             val signers = pkgInfo.signingInfo?.apkContentsSigners
             if (signers != null && signers.isNotEmpty()) {
-                val certBytes = signers[0].toByteArray()
-                val sha1 = bytesToHex(MessageDigest.getInstance("SHA-1").digest(certBytes))
-                val sha256 = bytesToHex(MessageDigest.getInstance("SHA-256").digest(certBytes))
-                log("当前App签名 SHA-1   : $sha1")
-                log("当前App签名 SHA-256 : $sha256")
+                log("当前App签名证书数量 : ${signers.size}")
+                signers.forEachIndexed { idx, sig ->
+                    val certBytes = sig.toByteArray()
+                    val sha1 = bytesToHex(MessageDigest.getInstance("SHA-1").digest(certBytes))
+                    val sha256 = bytesToHex(MessageDigest.getInstance("SHA-256").digest(certBytes))
+                    val prefix = if (signers.size > 1) "[证书#${idx + 1}] " else ""
+                    log("${prefix}当前App签名 SHA-1   : $sha1")
+                    log("${prefix}当前App签名 SHA-256 : $sha256")
+                }
                 log("(若使用支持自定义 ARA-M 的 eUICC 卡片，可将上方 SHA-1 写入访问规则)")
             }
         } catch (e: Throwable) {
