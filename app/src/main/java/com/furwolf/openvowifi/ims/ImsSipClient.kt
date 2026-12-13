@@ -128,6 +128,61 @@ class ImsSipClient(
     @Volatile private var securityVerifyHeader: String? = null
     @Volatile private var lastAuthHeader: String? = null
     @Volatile private var useSecAgree: Boolean = true
+    @Volatile private var includeCountryInPani: Boolean = true
+
+    // 生成合法本地管理单播 MAC 作为 i-wlan-node-id（避免部分 P-CSCF 拒绝全零 MAC）
+    private val wlanNodeId: String = run {
+        val mac = ByteArray(6)
+        IkeCrypto.random.nextBytes(mac)
+        mac[0] = ((mac[0].toInt() and 0xFE) or 0x02).toByte()
+        mac.joinToString("") { String.format("%02x", it.toInt() and 0xFF) }
+    }
+    private val homeIsoCountry: String? = mccToIsoCountry(profile.mcc)
+
+    // 构造 3GPP TS 24.229 P-Access-Network-Info 头，按 SIM 归属 MCC 自动附带 country
+    private fun buildPaniHeader(): String {
+        val base = "IEEE-802.11;i-wlan-node-id=$wlanNodeId"
+        val cc = homeIsoCountry
+        return if (includeCountryInPani && !cc.isNullOrBlank()) "$base;country=$cc" else base
+    }
+
+    companion object {
+        private fun mccToIsoCountry(mcc: String): String? = when (mcc) {
+            "234", "235" -> "GB"
+            "310", "311", "312", "313", "314", "315", "316" -> "US"
+            "302" -> "CA"
+            "454" -> "HK"
+            "455" -> "MO"
+            "460", "461" -> "CN"
+            "466" -> "TW"
+            "440", "441" -> "JP"
+            "450" -> "KR"
+            "525" -> "SG"
+            "505" -> "AU"
+            "530" -> "NZ"
+            "204" -> "NL"
+            "208" -> "FR"
+            "262" -> "DE"
+            "222" -> "IT"
+            "214" -> "ES"
+            "272" -> "IE"
+            "228" -> "CH"
+            "232" -> "AT"
+            "206" -> "BE"
+            "240" -> "SE"
+            "242" -> "NO"
+            "238" -> "DK"
+            "244" -> "FI"
+            "260" -> "PL"
+            "502" -> "MY"
+            "520" -> "TH"
+            "515" -> "PH"
+            "510" -> "ID"
+            "452" -> "VN"
+            "404", "405" -> "IN"
+            else -> null
+        }
+    }
 
     @Volatile var isRegistered: Boolean = false
         private set
@@ -178,6 +233,7 @@ class ImsSipClient(
         log("IMS Domain : $imsDomain")
         log("IMPI (脱敏): ${maskSipId(impi)}")
         log("IMPU (脱敏): ${maskSipId(impu)}")
+        log("PANI 头    : ${buildPaniHeader()}")
         log("本地端口/SPI: port-c=$clientPortC, port-s=$clientPortS, spi-c=$clientSpiC, spi-s=$clientSpiS")
 
         // 0. 连通性探测：依次检查候选 P-CSCF 的 ICMP 与 TCP 5060
@@ -369,6 +425,16 @@ class ImsSipClient(
                             continue
                         }
                     }
+                }
+
+                400 -> {
+                    if (includeCountryInPani && !homeIsoCountry.isNullOrBlank()) {
+                        log("⚠️ P-CSCF 返回 400 Bad Request，自动回退为不含 country 的 P-Access-Network-Info 重试...")
+                        includeCountryInPani = false
+                        continue
+                    }
+                    log("❌ REGISTER 返回错误状态: ${resp.startLine}")
+                    return false
                 }
 
                 423 -> {
@@ -1037,7 +1103,7 @@ class ImsSipClient(
             sb.append("Proxy-Require: sec-agree\r\n")
             sb.append("Security-Verify: $securityVerifyHeader\r\n")
         }
-        sb.append("P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=000000000000\r\n")
+        sb.append("P-Access-Network-Info: ${buildPaniHeader()}\r\n")
         sb.append("User-Agent: IM-client/OMA1.0 OpenVoWiFi/1.0\r\n")
         sb.append("Content-Type: application/sdp\r\n")
         sb.append("Content-Length: ${sdpBytes.size}\r\n\r\n")
@@ -1108,7 +1174,7 @@ class ImsSipClient(
             sb.append("Proxy-Require: sec-agree\r\n")
             sb.append("Security-Verify: $securityVerifyHeader\r\n")
         }
-        sb.append("P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=000000000000\r\n")
+        sb.append("P-Access-Network-Info: ${buildPaniHeader()}\r\n")
         for (h in extraHeaders) sb.append("$h\r\n")
         sb.append("Content-Length: 0\r\n\r\n")
         return sb.toString().toByteArray(Charsets.UTF_8)
@@ -1362,7 +1428,7 @@ class ImsSipClient(
             sb.append("Supported: path\r\n")
         }
         sb.append("Authorization: $authHeader\r\n")
-        sb.append("P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=000000000000\r\n")
+        sb.append("P-Access-Network-Info: ${buildPaniHeader()}\r\n")
         sb.append("User-Agent: IM-client/OMA1.0 OpenVoWiFi/1.0\r\n")
         sb.append("Content-Length: 0\r\n\r\n")
         return sb.toString().toByteArray(Charsets.UTF_8)
@@ -1394,7 +1460,7 @@ class ImsSipClient(
         sb.append("CSeq: $cseq MESSAGE\r\n")
         sb.append("P-Preferred-Identity: <$fromUri>\r\n")
         sb.append("Accept-Contact: *;+g.3gpp.smsip\r\n")
-        sb.append("P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=000000000000\r\n")
+        sb.append("P-Access-Network-Info: ${buildPaniHeader()}\r\n")
         if (useSecAgree && !securityVerifyHeader.isNullOrBlank()) {
             sb.append("Require: sec-agree\r\n")
             sb.append("Proxy-Require: sec-agree\r\n")
