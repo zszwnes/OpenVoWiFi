@@ -726,12 +726,14 @@ class OmapiUsimClient(private val context: Context) : Closeable {
         return false
     }
 
-    private fun readFirstRecord(ch: Channel): ByteArray? {
-        var resp = transmitWithAutoGetResponse(ch, byteArrayOf(0x00, 0xB2.toByte(), 0x01, 0x04, 0x00))
+    private fun readFirstRecord(ch: Channel): ByteArray? = readRecord(ch, 1)
+
+    private fun readRecord(ch: Channel, recordNum: Int): ByteArray? {
+        var resp = transmitWithAutoGetResponse(ch, byteArrayOf(0x00, 0xB2.toByte(), recordNum.toByte(), 0x04, 0x00))
         var sw = HexUtils.getStatusWord(resp)
         if (sw.startsWith("6C") && resp.size >= 2) {
             val le = resp[resp.size - 1]
-            resp = transmitWithAutoGetResponse(ch, byteArrayOf(0x00, 0xB2.toByte(), 0x01, 0x04, le))
+            resp = transmitWithAutoGetResponse(ch, byteArrayOf(0x00, 0xB2.toByte(), recordNum.toByte(), 0x04, le))
             sw = HexUtils.getStatusWord(resp)
         }
         if (sw != "9000" || resp.size <= 2) return null
