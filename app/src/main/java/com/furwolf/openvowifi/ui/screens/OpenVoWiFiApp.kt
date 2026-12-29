@@ -53,6 +53,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,11 +75,13 @@ import com.furwolf.openvowifi.ims.ImsSipClient
 import com.furwolf.openvowifi.service.VoWiFiForegroundService
 import kotlinx.coroutines.delay
 import java.util.Locale
+import kotlin.time.Duration.Companion.seconds
 
 data class OpenVoWiFiUiState(
     val connState: VoWiFiForegroundService.ConnState = VoWiFiForegroundService.ConnState.OFFLINE,
     val statusText: String = "未上线",
     val phoneLabel: String = "",
+    val serviceSimSlot: Int = VoWiFiConfig.SIM_SLOT_1,
     val learnedSmsc: String? = null,
     val currentTab: Int = 0,
     val activeChatPeer: String? = null,
@@ -96,7 +99,16 @@ data class OpenVoWiFiUiState(
     val hasNotifPermission: Boolean = true,
     val hasMicPermission: Boolean = true,
     val logLines: List<String> = emptyList()
-)
+) {
+    val activeSimSlot: Int
+        get() = if (connState == VoWiFiForegroundService.ConnState.OFFLINE) {
+            config.normalizedSimSlot
+        } else {
+            VoWiFiConfig.normalizeSimSlot(serviceSimSlot)
+        }
+
+    val activeSimLabel: String get() = "SIM$activeSimSlot"
+}
 
 interface OpenVoWiFiActions {
     fun onSelectTab(tab: Int)
@@ -108,13 +120,14 @@ interface OpenVoWiFiActions {
     fun onPlaceCall(destNumber: String)
     fun onDeleteCallLog(id: Long)
     fun onClearCallLogs()
-    fun onAnswerCall()
-    fun onHangupCall()
+    fun onAnswerCall(callId: String)
+    fun onHangupCall(callId: String)
     fun onToggleMute()
     fun onToggleSpeaker()
     fun onSendDtmf(digit: Char)
     fun onMinimizeCall(minimized: Boolean)
     fun onUpdateConfig(config: VoWiFiConfig, showToast: Boolean)
+    fun onSelectSimSlot(slot: Int)
     fun onReadCard()
     fun onTestEpdg()
     fun onRunSimProbe()
@@ -125,7 +138,6 @@ interface OpenVoWiFiActions {
     fun onCopyText(label: String, text: String)
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun OpenVoWiFiApp(
     state: OpenVoWiFiUiState,
@@ -149,11 +161,13 @@ fun OpenVoWiFiApp(
                     OpenVoWiFiTopBar(
                         connState = state.connState,
                         statusText = state.statusText,
+                        simSlot = state.activeSimSlot,
+                        simLabel = state.activeSimLabel,
                         onToggleOnline = actions::onToggleOnline
                     )
                     if (showMiniCallBanner) {
                         MiniCallBanner(
-                            call = state.activeCall!!,
+                            call = state.activeCall,
                             addStatusBarPadding = false,
                             onExpand = { actions.onMinimizeCall(false) }
                         )
@@ -245,6 +259,7 @@ fun OpenVoWiFiApp(
                         2 -> ConfigScreen(
                             state = state,
                             onUpdateConfig = actions::onUpdateConfig,
+                            onSelectSimSlot = actions::onSelectSimSlot,
                             onReadCard = actions::onReadCard,
                             onTestEpdg = actions::onTestEpdg,
                             onRunSimProbe = actions::onRunSimProbe,
@@ -271,7 +286,7 @@ fun OpenVoWiFiApp(
                 Column(modifier = Modifier.fillMaxSize()) {
                     if (showMiniCallBanner) {
                         MiniCallBanner(
-                            call = state.activeCall!!,
+                            call = state.activeCall,
                             addStatusBarPadding = true,
                             onExpand = { actions.onMinimizeCall(false) }
                         )
@@ -298,17 +313,19 @@ fun OpenVoWiFiApp(
             exit = fadeOut() + slideOutVertically { it / 6 }
         ) {
             state.activeCall?.let { call ->
-                CallOverlayScreen(
-                    call = call,
-                    isMuted = state.isMuted,
-                    isSpeakerOn = state.isSpeakerOn,
-                    onMinimize = { actions.onMinimizeCall(true) },
-                    onAnswer = actions::onAnswerCall,
-                    onHangup = actions::onHangupCall,
-                    onToggleMute = actions::onToggleMute,
-                    onToggleSpeaker = actions::onToggleSpeaker,
-                    onSendDtmf = actions::onSendDtmf
-                )
+                key(call.callId) {
+                    CallOverlayScreen(
+                        call = call,
+                        isMuted = state.isMuted,
+                        isSpeakerOn = state.isSpeakerOn,
+                        onMinimize = { actions.onMinimizeCall(true) },
+                        onAnswer = { actions.onAnswerCall(call.callId) },
+                        onHangup = { actions.onHangupCall(call.callId) },
+                        onToggleMute = actions::onToggleMute,
+                        onToggleSpeaker = actions::onToggleSpeaker,
+                        onSendDtmf = actions::onSendDtmf
+                    )
+                }
             }
         }
     }
@@ -319,12 +336,24 @@ fun OpenVoWiFiApp(
 private fun OpenVoWiFiTopBar(
     connState: VoWiFiForegroundService.ConnState,
     statusText: String,
+    simSlot: Int,
+    simLabel: String,
     onToggleOnline: () -> Unit
 ) {
     val dotColor = when (connState) {
         VoWiFiForegroundService.ConnState.ONLINE -> Color(0xFF1F9D55)
         VoWiFiForegroundService.ConnState.CONNECTING -> Color(0xFFE5A00D)
         VoWiFiForegroundService.ConnState.OFFLINE -> MaterialTheme.colorScheme.outline
+    }
+    val simBadgeContainer = if (simSlot == VoWiFiConfig.SIM_SLOT_2) {
+        MaterialTheme.colorScheme.secondaryContainer
+    } else {
+        MaterialTheme.colorScheme.primaryContainer
+    }
+    val simBadgeContent = if (simSlot == VoWiFiConfig.SIM_SLOT_2) {
+        MaterialTheme.colorScheme.onSecondaryContainer
+    } else {
+        MaterialTheme.colorScheme.onPrimaryContainer
     }
 
     TopAppBar(
@@ -361,8 +390,24 @@ private fun OpenVoWiFiTopBar(
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
+                    Spacer(Modifier.width(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = simBadgeContainer
+                    ) {
+                        Text(
+                            text = simLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = simBadgeContent,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                        )
+                    }
                 }
             }
         },
@@ -371,11 +416,15 @@ private fun OpenVoWiFiTopBar(
             val isOnline = connState == VoWiFiForegroundService.ConnState.ONLINE
             Button(
                 onClick = onToggleOnline,
-                enabled = !isConnecting,
+                enabled = true,
                 shape = RoundedCornerShape(20.dp),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isOnline) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    containerColor = when {
+                        isOnline -> MaterialTheme.colorScheme.error
+                        isConnecting -> MaterialTheme.colorScheme.secondary
+                        else -> MaterialTheme.colorScheme.primary
+                    },
                     contentColor = Color.White
                 ),
                 modifier = Modifier.padding(end = 10.dp)
@@ -384,10 +433,10 @@ private fun OpenVoWiFiTopBar(
                     CircularProgressIndicator(
                         modifier = Modifier.size(14.dp),
                         strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = Color.White
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text("连接中", fontSize = 13.sp)
+                    Text("取消", fontSize = 13.sp)
                 } else {
                     Icon(
                         imageVector = Icons.Rounded.PowerSettingsNew,
@@ -409,10 +458,10 @@ private fun MiniCallBanner(
     onExpand: () -> Unit
 ) {
     var elapsedSec by remember(call.callId, call.startedAtMs) { mutableLongStateOf(0L) }
-    LaunchedEffect(call.state, call.startedAtMs) {
+    LaunchedEffect(call.callId, call.state, call.startedAtMs) {
         while (call.state == ImsSipClient.CallState.ACTIVE && call.startedAtMs > 0L) {
             elapsedSec = maxOf(0L, (System.currentTimeMillis() - call.startedAtMs) / 1000L)
-            delay(1000L)
+            delay(1.seconds)
         }
     }
     val label = when (call.state) {
@@ -420,7 +469,7 @@ private fun MiniCallBanner(
             val dur = String.format(Locale.US, "%02d:%02d", elapsedSec / 60, elapsedSec % 60)
             "正在与 ${call.peerDisplay} 通话 ($dur) · 点击返回"
         }
-        ImsSipClient.CallState.INCOMING_RINGING -> "语音来电 ${call.peerDisplay} · 点击接听"
+        ImsSipClient.CallState.INCOMING_RINGING -> "语音来电 ${call.peerDisplay} · 点击查看"
         else -> "正在呼叫 ${call.peerDisplay} · 点击返回"
     }
 

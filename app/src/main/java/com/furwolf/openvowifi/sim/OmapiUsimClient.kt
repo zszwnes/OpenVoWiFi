@@ -36,8 +36,31 @@ data class SimProfileInfo(
 }
 
 sealed class AkaAuthResult {
-    data class Success(val res: ByteArray, val ck: ByteArray, val ik: ByteArray) : AkaAuthResult()
-    data class SyncFailure(val auts: ByteArray) : AkaAuthResult()
+    data class Success(val res: ByteArray, val ck: ByteArray, val ik: ByteArray) : AkaAuthResult() {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is Success) return false
+            return res.contentEquals(other.res) && ck.contentEquals(other.ck) && ik.contentEquals(other.ik)
+        }
+
+        override fun hashCode(): Int {
+            var result = res.contentHashCode()
+            result = 31 * result + ck.contentHashCode()
+            result = 31 * result + ik.contentHashCode()
+            return result
+        }
+    }
+
+    data class SyncFailure(val auts: ByteArray) : AkaAuthResult() {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is SyncFailure) return false
+            return auts.contentEquals(other.auts)
+        }
+
+        override fun hashCode(): Int = auts.contentHashCode()
+    }
+
     data class Error(val sw: String, val rawHex: String, val message: String) : AkaAuthResult()
 }
 
@@ -57,6 +80,16 @@ class OmapiUsimClient(private val context: Context) : Closeable {
     var activeReaderName: String = ""
         private set
 
+    internal data class OmapiReaderCandidate(
+        val name: String,
+        val present: Boolean
+    )
+
+    internal sealed class ReaderSelectionResult {
+        data class Matched(val readerNames: List<String>) : ReaderSelectionResult()
+        data class Failed(val reason: String) : ReaderSelectionResult()
+    }
+
     companion object {
         private val AID_USIM_PREFIX = HexUtils.hexToBytes("A0000000871002")
         private val AID_ISIM_PREFIX = HexUtils.hexToBytes("A0000000871004")
@@ -65,10 +98,73 @@ class OmapiUsimClient(private val context: Context) : Closeable {
             "346", "348", "350", "352", "354", "356", "358", "360", "365", "366",
             "376", "708", "722", "732"
         )
+
+        internal fun isSimReaderName(name: String): Boolean {
+            val trimmed = name.trim()
+            return trimmed.startsWith("SIM", ignoreCase = true) ||
+                trimmed.startsWith("UICC", ignoreCase = true)
+        }
+
+        /**
+         * 解析 OMAPI Reader 名称对应的卡槽号（1=SIM1, 2=SIM2）。
+         * 支持常见命名：SIM1 / SIM2 / SIM 1 / UICC1 / UICC2，无编号的 SIM / UICC 归为卡槽 1。
+         */
+        internal fun parseSimSlotFromReaderName(name: String): Int? {
+            val trimmed = name.trim()
+            if (!isSimReaderName(trimmed)) return null
+            val suffix = when {
+                trimmed.startsWith("UICC", ignoreCase = true) -> trimmed.substring(4).trim()
+                trimmed.startsWith("SIM", ignoreCase = true) -> trimmed.substring(3).trim()
+                else -> return null
+            }
+            if (suffix.isEmpty()) return 1
+            val digits = suffix.takeWhile { it.isDigit() }
+            return digits.toIntOrNull()?.takeIf { it > 0 }
+        }
+
+        internal fun selectReaders(
+            readers: List<OmapiReaderCandidate>,
+            preferredReader: String? = null,
+            simSlot: Int? = null
+        ): ReaderSelectionResult {
+            val simReaders = readers.filter { isSimReaderName(it.name) }
+            if (simReaders.isEmpty()) {
+                return ReaderSelectionResult.Failed("未发现任何 SIM OMAPI Reader")
+            }
+
+            if (simSlot != null) {
+                val slotReaders = simReaders.filter { parseSimSlotFromReaderName(it.name) == simSlot }
+                if (slotReaders.isEmpty()) {
+                    val available = simReaders.joinToString(", ") { "${it.name}(在位=${it.present})" }
+                    return ReaderSelectionResult.Failed("未找到 SIM$simSlot 对应的 OMAPI Reader（当前设备: $available）")
+                }
+                val presentSlotReaders = slotReaders.filter { it.present }
+                if (presentSlotReaders.isEmpty()) {
+                    return ReaderSelectionResult.Failed("SIM$simSlot 未检测到在位的 SIM / eSIM 卡（请确认该卡槽已插卡或已启用 Profile）")
+                }
+                return ReaderSelectionResult.Matched(presentSlotReaders.map { it.name })
+            }
+
+            val presentSimReaders = simReaders.filter { it.present }
+            if (presentSimReaders.isEmpty()) {
+                return ReaderSelectionResult.Failed("未发现在位的 SIM OMAPI Reader")
+            }
+
+            val ordered = if (!preferredReader.isNullOrBlank()) {
+                presentSimReaders.sortedByDescending { it.name.equals(preferredReader, ignoreCase = true) }
+            } else {
+                presentSimReaders.sortedBy { parseSimSlotFromReaderName(it.name) ?: Int.MAX_VALUE }
+            }
+            return ReaderSelectionResult.Matched(ordered.map { it.name })
+        }
     }
 
     @Synchronized
-    fun connect(preferredReader: String? = null, log: (String) -> Unit): Boolean {
+    fun connect(
+        preferredReader: String? = null,
+        simSlot: Int? = null,
+        log: (String) -> Unit
+    ): Boolean {
         close()
         val latch = CountDownLatch(1)
         val exec = Executors.newSingleThreadExecutor()
@@ -83,22 +179,21 @@ class OmapiUsimClient(private val context: Context) : Closeable {
             return false
         }
 
-        val simReaders = svc.readers.filter { r ->
-            r.isSecureElementPresent &&
-                (r.name.startsWith("SIM", ignoreCase = true) || r.name.startsWith("UICC", ignoreCase = true))
+        val selection = selectReaders(
+            readers = svc.readers.map { OmapiReaderCandidate(it.name, it.isSecureElementPresent) },
+            preferredReader = preferredReader,
+            simSlot = simSlot
+        )
+        val targetNames = when (selection) {
+            is ReaderSelectionResult.Matched -> selection.readerNames
+            is ReaderSelectionResult.Failed -> {
+                log("❌ ${selection.reason}")
+                close()
+                return false
+            }
         }
-
-        if (simReaders.isEmpty()) {
-            log("❌ 未发现在位的 SIM OMAPI Reader")
-            close()
-            return false
-        }
-
-        val orderedReaders = if (!preferredReader.isNullOrBlank()) {
-            simReaders.sortedByDescending { it.name.equals(preferredReader, ignoreCase = true) }
-        } else {
-            simReaders
-        }
+        val readerByName = svc.readers.associateBy { it.name }
+        val orderedReaders = targetNames.mapNotNull { readerByName[it] }
 
         for (reader in orderedReaders) {
             try {
@@ -362,7 +457,7 @@ class OmapiUsimClient(private val context: Context) : Closeable {
         log("发送前 EF_IMSI : ${beforeImsi?.let { maskImsiForLog(it) } ?: "(读取失败)"}")
         val lociRaw = selectAndReadBinary(ch, byteArrayOf(0x6F, 0x7E), 11, log)
         if (lociRaw != null && lociRaw.size >= 11) {
-            val lociPlmn = decodePlmnBcd(lociRaw, 4)
+            val lociPlmn = decodePlmnBcd(lociRaw.copyOfRange(4, 7))
             val updStatus = lociRaw[10].toInt() and 0xFF
             log("发送前 EF_LOCI : ${HexUtils.bytesToHex(lociRaw)} (PLMN=$lociPlmn, status=$updStatus)")
         } else {
@@ -462,11 +557,11 @@ class OmapiUsimClient(private val context: Context) : Closeable {
         )
     }
 
-    private fun decodePlmnBcd(data: ByteArray, offset: Int): String {
-        if (offset + 3 > data.size) return "?"
-        val b0 = data[offset].toInt() and 0xFF
-        val b1 = data[offset + 1].toInt() and 0xFF
-        val b2 = data[offset + 2].toInt() and 0xFF
+    private fun decodePlmnBcd(data: ByteArray): String {
+        if (data.size < 3) return "?"
+        val b0 = data[0].toInt() and 0xFF
+        val b1 = data[1].toInt() and 0xFF
+        val b2 = data[2].toInt() and 0xFF
         if (b0 == 0xFF && b1 == 0xFF && b2 == 0xFF) return "(空/未驻网)"
         val mcc1 = b0 and 0x0F
         val mcc2 = (b0 ushr 4) and 0x0F
@@ -516,8 +611,7 @@ class OmapiUsimClient(private val context: Context) : Closeable {
         }
 
         val data = resp.copyOfRange(0, resp.size - 2)
-        val tag = data[0].toInt() and 0xFF
-        return when (tag) {
+        return when (val tag = data[0].toInt() and 0xFF) {
             0xDB -> {
                 try {
                     var pos = 1
@@ -553,7 +647,7 @@ class OmapiUsimClient(private val context: Context) : Closeable {
         return try {
             if (!selectFile(ch, fileId)) return null
             val raw = if (isRecordFile) {
-                readRecord(ch, 1)
+                readFirstRecord(ch)
             } else {
                 readBinaryAuto(ch, 128)
             } ?: return null
@@ -576,7 +670,7 @@ class OmapiUsimClient(private val context: Context) : Closeable {
     private fun readSmscFromEfSmsp(ch: Channel): String? {
         return try {
             if (!selectFile(ch, byteArrayOf(0x6F, 0x42))) return null
-            val rec = readRecord(ch, 1) ?: return null
+            val rec = readFirstRecord(ch) ?: return null
             // EF_SMSP 末尾固定 28 字节：ParamInd(1) + DestAddr(12) + SCAddr(12) + PID(1) + DCS(1) + VP(1)
             if (rec.size < 28) return null
             val base = rec.size - 28
@@ -585,7 +679,7 @@ class OmapiUsimClient(private val context: Context) : Closeable {
             if ((paramInd and 0x02) != 0) return null
             val scStart = base + 13
             val scLen = rec[scStart].toInt() and 0xFF
-            if (scLen < 2 || scLen > 11 || scStart + 1 + scLen > rec.size) return null
+            if (scLen !in 2..11 || scStart + 1 + scLen > rec.size) return null
             val tonNpi = rec[scStart + 1].toInt() and 0xFF
             val digits = decodeSwappedBcd(rec, scStart + 2, scLen - 1)
             if (digits.isEmpty()) return null
@@ -601,12 +695,12 @@ class OmapiUsimClient(private val context: Context) : Closeable {
     private fun readMsisdnFromEfMsisdn(ch: Channel): String? {
         return try {
             if (!selectFile(ch, byteArrayOf(0x6F, 0x40))) return null
-            val rec = readRecord(ch, 1) ?: return null
+            val rec = readFirstRecord(ch) ?: return null
             // EF_MSISDN 末尾固定 14 字节：Len(1) + TON/NPI(1) + BCD(10) + CCP2(1) + Ext5(1)
             if (rec.size < 14) return null
             val base = rec.size - 14
             val bcdLen = rec[base].toInt() and 0xFF
-            if (bcdLen < 2 || bcdLen > 11 || base + 1 + bcdLen > rec.size) return null
+            if (bcdLen !in 2..11 || base + 1 + bcdLen > rec.size) return null
             val tonNpi = rec[base + 1].toInt() and 0xFF
             val digits = decodeSwappedBcd(rec, base + 2, bcdLen - 1)
             if (digits.isEmpty()) return null
@@ -632,12 +726,12 @@ class OmapiUsimClient(private val context: Context) : Closeable {
         return false
     }
 
-    private fun readRecord(ch: Channel, recordNum: Int): ByteArray? {
-        var resp = transmitWithAutoGetResponse(ch, byteArrayOf(0x00, 0xB2.toByte(), recordNum.toByte(), 0x04, 0x00))
+    private fun readFirstRecord(ch: Channel): ByteArray? {
+        var resp = transmitWithAutoGetResponse(ch, byteArrayOf(0x00, 0xB2.toByte(), 0x01, 0x04, 0x00))
         var sw = HexUtils.getStatusWord(resp)
         if (sw.startsWith("6C") && resp.size >= 2) {
             val le = resp[resp.size - 1]
-            resp = transmitWithAutoGetResponse(ch, byteArrayOf(0x00, 0xB2.toByte(), recordNum.toByte(), 0x04, le))
+            resp = transmitWithAutoGetResponse(ch, byteArrayOf(0x00, 0xB2.toByte(), 0x01, 0x04, le))
             sw = HexUtils.getStatusWord(resp)
         }
         if (sw != "9000" || resp.size <= 2) return null

@@ -49,7 +49,9 @@ class RtpAudioEngine(
         private fun seqDiff(a: Int, b: Int): Int = ((a - b) shl 16) shr 16
     }
 
-    private data class RtpPacket(
+    private data class AmrToc(val ft: Int, val q: Int)
+
+    private class RtpPacket(
         val seq: Int,
         val ssrc: Int,
         val marker: Boolean,
@@ -61,7 +63,7 @@ class RtpAudioEngine(
      * 轻量级 RTP 抖动缓冲：按 16-bit 序号有序缓存、自动处理 SSRC 切换/重排/溢出追帧
      */
     private class RtpJitterBuffer {
-        private val lock = Object()
+        private val lock = Any()
         // 使用相对基准序号展开的连续 Int 键，保证跨 65535 -> 0 回绕时 TreeMap 排序依然严格正确
         private val map = TreeMap<Int, RtpPacket>()
         private var initialized = false
@@ -87,7 +89,6 @@ class RtpAudioEngine(
                 reorderedCount = 0
                 plcCount = 0
                 droppedOverflowCount = 0
-                lock.notifyAll()
             }
         }
 
@@ -143,8 +144,6 @@ class RtpAudioEngine(
                         nextPlayExtSeq = firstKey + 1
                     }
                 }
-
-                lock.notifyAll()
             }
         }
 
@@ -227,10 +226,6 @@ class RtpAudioEngine(
             }
         }
 
-        fun wakeUp() {
-            synchronized(lock) { lock.notifyAll() }
-        }
-
         private fun resetLocked(firstPkt: RtpPacket) {
             map.clear()
             initialized = true
@@ -241,7 +236,6 @@ class RtpAudioEngine(
             maxSeenExtSeq = 0
             firstArrivalMs = firstPkt.arrivalMs
             map[0] = firstPkt
-            lock.notifyAll()
         }
 
         private fun toExtendedSeqLocked(seq16: Int): Int {
@@ -817,14 +811,14 @@ class RtpAudioEngine(
         if (rtpPayload.size < 2) return frames
 
         if (octetAlign) {
-            val tocs = mutableListOf<Pair<Int, Int>>()
+            val tocs = mutableListOf<AmrToc>()
             var pos = 1
             while (pos < rtpPayload.size) {
                 val b = rtpPayload[pos++].toInt() and 0xFF
                 val f = (b ushr 7) and 0x01
                 val ft = (b ushr 3) and 0x0F
                 val q = (b ushr 2) and 0x01
-                tocs.add(ft to q)
+                tocs.add(AmrToc(ft, q))
                 if (f == 0) break
             }
             for ((ft, q) in tocs) {
@@ -841,12 +835,12 @@ class RtpAudioEngine(
             val reader = BitReader(rtpPayload)
             if (reader.remainingBits() < 10) return frames
             reader.readBits(4)
-            val tocs = mutableListOf<Pair<Int, Int>>()
+            val tocs = mutableListOf<AmrToc>()
             while (reader.remainingBits() >= 6) {
                 val f = reader.readBits(1)
                 val ft = reader.readBits(4)
                 val q = reader.readBits(1)
-                tocs.add(ft to q)
+                tocs.add(AmrToc(ft, q))
                 if (f == 0) break
             }
             for ((ft, q) in tocs) {
@@ -1026,7 +1020,6 @@ class RtpAudioEngine(
         if (!running.compareAndSet(true, false)) return
         tunnel.unregisterMediaUdpPort(localRtpPort)
         log("🔇 RTP 语音引擎已停止 (统计: 收包=${jitterBuffer.rxCount}, 乱序重排=${jitterBuffer.reorderedCount}, 丢包补帧=${jitterBuffer.plcCount}, 溢出追帧=${jitterBuffer.droppedOverflowCount})")
-        jitterBuffer.wakeUp()
         jitterBuffer.clear()
         txThread?.interrupt()
         rxThread?.interrupt()

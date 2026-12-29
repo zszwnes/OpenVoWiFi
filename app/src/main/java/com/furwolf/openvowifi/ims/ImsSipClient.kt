@@ -1,5 +1,6 @@
 package com.furwolf.openvowifi.ims
 
+import android.os.SystemClock
 import com.furwolf.openvowifi.ike.IkeCrypto
 import com.furwolf.openvowifi.media.RtpAudioEngine
 import com.furwolf.openvowifi.media.SdpCodec
@@ -7,14 +8,18 @@ import com.furwolf.openvowifi.sim.AkaAuthResult
 import com.furwolf.openvowifi.sim.OmapiUsimClient
 import com.furwolf.openvowifi.sim.SimProfileInfo
 import com.furwolf.openvowifi.tunnel.EspTunnel
+import com.furwolf.openvowifi.util.HexUtils
 
 import android.util.Base64
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -24,13 +29,18 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class ImsSipClient(
     private val tunnel: EspTunnel,
-    private val usimClient: OmapiUsimClient,
+    private val usimClient: OmapiUsimClient?,
     private val profile: SimProfileInfo,
     private val log: (String) -> Unit,
     private val onSmsReceived: (Sms3gppCodec.DecodedRpMessage.MtSms) -> Unit,
     private val onRpDeliveryReport: ((rpMr: Int, ok: Boolean, cause: Int) -> Unit)? = null,
-    private val callListener: CallEventListener? = null
+    private val callListener: CallEventListener? = null,
+    private val onRegistrationLost: ((reason: String) -> Unit)? = null
 ) : Closeable {
+
+    private companion object {
+        private const val REGISTER_DIGEST_NC = "00000001"
+    }
 
     enum class CallState { IDLE, OUTGOING_DIALING, OUTGOING_RINGING, INCOMING_RINGING, ACTIVE }
 
@@ -49,7 +59,7 @@ class ImsSipClient(
         fun onEarlyMediaStarted()
     }
 
-    private data class CallDialog(
+    private class CallDialog(
         val callId: String,
         val peerDisplay: String,
         val isOutgoing: Boolean,
@@ -59,6 +69,7 @@ class ImsSipClient(
         val remoteUri: String,
         var remoteTarget: String,
         var routeSet: List<String>,
+        val inviteRoutes: List<String> = routeSet,
         val inviteCseq: Int,
         val inviteBranch: String,
         val localRtpPort: Int,
@@ -73,6 +84,12 @@ class ImsSipClient(
         var incomingViaInnerIpsec: Boolean = false,
         var parsedRemoteOffer: SdpCodec.ParsedSdp? = null,
         var lastAnswerSdp: String? = null,
+        var lastInviteResponse: ByteArray? = null,
+        var incomingAckReceived: Boolean = false,
+        var okRetransmitFuture: ScheduledFuture<*>? = null,
+        var provisionalReceived: Boolean = false,
+        var cancelling: Boolean = false,
+        var cancelSent: Boolean = false,
         var earlyMediaStarted: Boolean = false
     ) {
         fun toInfo(): ActiveCallInfo = ActiveCallInfo(callId, peerDisplay, isOutgoing, state, codecName, startedAtMs)
@@ -94,6 +111,27 @@ class ImsSipClient(
 
         fun cseqNum(): Int = header("CSeq")?.trim()?.substringBefore(" ")?.toIntOrNull() ?: -1
         fun cseqMethod(): String = header("CSeq")?.trim()?.substringAfter(" ")?.trim()?.uppercase() ?: ""
+
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is SipMessage) return false
+            return startLine == other.startLine &&
+                isResponse == other.isResponse &&
+                statusCode == other.statusCode &&
+                method == other.method &&
+                headers == other.headers &&
+                body.contentEquals(other.body)
+        }
+
+        override fun hashCode(): Int {
+            var result = startLine.hashCode()
+            result = 31 * result + isResponse.hashCode()
+            result = 31 * result + statusCode
+            result = 31 * result + method.hashCode()
+            result = 31 * result + headers.hashCode()
+            result = 31 * result + body.contentHashCode()
+            return result
+        }
     }
 
     private data class PendingWaiter(
@@ -110,12 +148,15 @@ class ImsSipClient(
 
     private val clientPortC: Int
     private val clientPortS: Int
-    private val clientSpiC: Long
-    private val clientSpiS: Long
+    @Volatile private var clientSpiC: Long
+    @Volatile private var clientSpiS: Long
 
     private val regCallId = "${UUID.randomUUID().toString().replace("-", "").take(16)}@${tunnel.localIpText}"
     private val regFromTag = UUID.randomUUID().toString().replace("-", "").take(10)
     private val sipInstanceUuid = UUID.randomUUID().toString()
+    private val wlanNodeId: String = generateLocallyAdministeredUnicastMac()
+    private val paniCountryIso: String? = MccCountryMap.resolveIsoCountry(profile.mcc)
+    @Volatile private var includePaniCountry: Boolean = paniCountryIso != null
     private val cseqCounter = AtomicInteger(0)
     private val rpMrCounter = AtomicInteger(1)
     private val tpMrCounter = AtomicInteger(1)
@@ -128,61 +169,6 @@ class ImsSipClient(
     @Volatile private var securityVerifyHeader: String? = null
     @Volatile private var lastAuthHeader: String? = null
     @Volatile private var useSecAgree: Boolean = true
-    @Volatile private var includeCountryInPani: Boolean = true
-
-    // 生成合法本地管理单播 MAC 作为 i-wlan-node-id（避免部分 P-CSCF 拒绝全零 MAC）
-    private val wlanNodeId: String = run {
-        val mac = ByteArray(6)
-        IkeCrypto.random.nextBytes(mac)
-        mac[0] = ((mac[0].toInt() and 0xFE) or 0x02).toByte()
-        mac.joinToString("") { String.format("%02x", it.toInt() and 0xFF) }
-    }
-    private val homeIsoCountry: String? = mccToIsoCountry(profile.mcc)
-
-    // 构造 3GPP TS 24.229 P-Access-Network-Info 头，按 SIM 归属 MCC 自动附带 country
-    private fun buildPaniHeader(): String {
-        val base = "IEEE-802.11;i-wlan-node-id=$wlanNodeId"
-        val cc = homeIsoCountry
-        return if (includeCountryInPani && !cc.isNullOrBlank()) "$base;country=$cc" else base
-    }
-
-    companion object {
-        private fun mccToIsoCountry(mcc: String): String? = when (mcc) {
-            "234", "235" -> "GB"
-            "310", "311", "312", "313", "314", "315", "316" -> "US"
-            "302" -> "CA"
-            "454" -> "HK"
-            "455" -> "MO"
-            "460", "461" -> "CN"
-            "466" -> "TW"
-            "440", "441" -> "JP"
-            "450" -> "KR"
-            "525" -> "SG"
-            "505" -> "AU"
-            "530" -> "NZ"
-            "204" -> "NL"
-            "208" -> "FR"
-            "262" -> "DE"
-            "222" -> "IT"
-            "214" -> "ES"
-            "272" -> "IE"
-            "228" -> "CH"
-            "232" -> "AT"
-            "206" -> "BE"
-            "240" -> "SE"
-            "242" -> "NO"
-            "238" -> "DK"
-            "244" -> "FI"
-            "260" -> "PL"
-            "502" -> "MY"
-            "520" -> "TH"
-            "515" -> "PH"
-            "510" -> "ID"
-            "452" -> "VN"
-            "404", "405" -> "IN"
-            else -> null
-        }
-    }
 
     @Volatile var isRegistered: Boolean = false
         private set
@@ -194,17 +180,41 @@ class ImsSipClient(
         private set
     @Volatile private var serviceRoutes: List<String> = emptyList()
     @Volatile private var regExpiresSec: Int = 3600
+    @Volatile private var lastRegSuccessAtMs = 0L
+    private val regLostNotified = AtomicBoolean(false)
 
     private val pendingResponses = ConcurrentHashMap<Int, PendingWaiter>()
     private val tcpRxBuffers = ConcurrentHashMap<EspTunnel.TcpConn, ByteArrayOutputStream>()
     private val closed = AtomicBoolean(false)
-    private var reRegThread: Thread? = null
+    @Volatile private var reRegThread: Thread? = null
     private var tcpKeepaliveThread: Thread? = null
 
     private val callLock = Any()
+    private val cancellingDialogs = ConcurrentHashMap<String, CallDialog>()
+    private val sipTxExecutor = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "ImsSip-Tx").apply { isDaemon = true }
+    }
+    private val scheduler = Executors.newSingleThreadScheduledExecutor { task ->
+        Thread(task, "ImsSip-CallTimer").apply { isDaemon = true }
+    }
     @Volatile private var activeDialog: CallDialog? = null
 
+    internal var clockMs: () -> Long = {
+        try {
+            SystemClock.elapsedRealtime()
+        } catch (_: Throwable) {
+            System.nanoTime() / 1_000_000L
+        }
+    }
+    internal var sipTimerT1Ms: Long = 500L
+    internal var sipTimerT2Ms: Long = 4000L
+    internal var incomingAckTimeoutMs: Long = 32_000L
+
     fun getActiveCallInfo(): ActiveCallInfo? = activeDialog?.toInfo()
+
+    internal fun markRegisteredForTest(registered: Boolean = true) {
+        isRegistered = registered
+    }
 
     init {
         val basePort = 31000 + (IkeCrypto.random.nextInt(4000) * 2)
@@ -220,6 +230,7 @@ class ImsSipClient(
         tunnel.onTcpStreamData = { conn, chunk ->
             handleTcpChunk(conn, chunk)
         }
+        tunnel.onTcpClosed = { conn -> tcpRxBuffers.remove(conn) }
     }
 
     /**
@@ -233,8 +244,8 @@ class ImsSipClient(
         log("IMS Domain : $imsDomain")
         log("IMPI (脱敏): ${maskSipId(impi)}")
         log("IMPU (脱敏): ${maskSipId(impu)}")
-        log("PANI 头    : ${buildPaniHeader()}")
         log("本地端口/SPI: port-c=$clientPortC, port-s=$clientPortS, spi-c=$clientSpiC, spi-s=$clientSpiS")
+        log("P-Access-Network-Info: ${buildPaniHeaderValue()}")
 
         // 0. 连通性探测：依次检查候选 P-CSCF 的 ICMP 与 TCP 5060
         var chosenPcscfIdx = 0
@@ -274,17 +285,27 @@ class ImsSipClient(
         return runRegisterLoop()
     }
 
-    private fun runRegisterLoop(): Boolean {
+    internal fun runRegisterLoop(deadlineMs: Long = Long.MAX_VALUE): Boolean {
+        val currentSa = tunnel.innerSipSa
+        if (currentSa != null || !useInnerIpsec) {
+            val reserved = setOf(clientSpiC, clientSpiS, currentSa?.clientSpiC, currentSa?.clientSpiS)
+            var baseSpi: Long
+            do {
+                baseSpi = (IkeCrypto.random.nextInt(0x3FFFFFFF) + 0x10000).toLong()
+            } while (baseSpi in reserved || baseSpi + 1 in reserved)
+            clientSpiC = baseSpi
+            clientSpiS = baseSpi + 1
+        }
         var authHeader = "Digest username=\"$impi\", realm=\"$imsDomain\", nonce=\"\", uri=\"sip:$imsDomain\", response=\"\""
 
-        for (attempt in 1..6) {
-            if (closed.get()) return false
+        for (attempt in 1..8) {
+            if (closed.get() || monotonicMs() >= deadlineMs) return false
             val cseq = cseqCounter.incrementAndGet()
             val req = buildRegisterRequest(cseq, authHeader, regExpiresSec)
             val transportStr = if (useTcp) "TCP" else "UDP"
             log("\n>>> [SIP #$attempt] 发送 REGISTER ($transportStr, CSeq=$cseq, dst=$pcscfHost:$targetPort, innerIPsec=$useInnerIpsec, secAgree=$useSecAgree, ${req.size}B)...")
 
-            val resp = sendSipAndWait(cseq, req)
+            val resp = sendSipAndWait(cseq, req, deadlineMs)
             if (resp == null) {
                 // 如果 TCP 超时，尝试回退 UDP；或者如果 UDP 超时且还有备用 P-CSCF，提示用户
                 if (useTcp && !useInnerIpsec) {
@@ -303,6 +324,16 @@ class ImsSipClient(
                 200 -> {
                     onRegisterSuccess(resp)
                     return true
+                }
+
+                400 -> {
+                    if (includePaniCountry && !paniCountryIso.isNullOrBlank()) {
+                        log("⚠️ P-CSCF 返回 400 Bad Request，自动去掉 P-Access-Network-Info 的 country=$paniCountryIso 后重试...")
+                        includePaniCountry = false
+                        continue
+                    }
+                    logRegisterError(resp)
+                    return false
                 }
 
                 420 -> {
@@ -347,7 +378,11 @@ class ImsSipClient(
                     val autn = nonceBytes.copyOfRange(16, 32)
                     log("    调用 OMAPI (${if (profile.hasIsim) "ISIM/USIM" else "USIM"}) 执行硬件 IMS-AKA...")
 
-                    when (val aka = usimClient.authenticateImsAka(rand, autn, log)) {
+                    val usim = usimClient ?: run {
+                        log("❌ 未提供 OMAPI USIM 客户端，无法执行 IMS-AKA")
+                        return false
+                    }
+                    when (val aka = usim.authenticateImsAka(rand, autn, log)) {
                         is AkaAuthResult.SyncFailure -> {
                             val autsB64 = Base64.encodeToString(aka.auts, Base64.NO_WRAP)
                             log("↻ 发送带 auts 的 REGISTER 重新同步 SQN...")
@@ -381,7 +416,9 @@ class ImsSipClient(
                                     if (useTcp) {
                                         closeActiveTcp()
                                         log("    -> 建立内层 IPsec 保护的 TCP 连接 ($clientPortC -> $pcscfHost:${sa.serverPortS})...")
-                                        val protConn = tunnel.openTcp(clientPortC, sa.serverPortS, useInnerIpsec = true, timeoutMs = 4000)
+                                        val timeout = remainingBudget(deadlineMs, 4000)
+                                        if (timeout == 0L) return false
+                                        val protConn = tunnel.openTcp(clientPortC, sa.serverPortS, useInnerIpsec = true, timeoutMs = timeout)
                                         if (protConn != null && protConn.connected) {
                                             activeTcpConn = protConn
                                             log("    ✅ 内层 IPsec 保护的 TCP 连接建立成功!")
@@ -397,17 +434,14 @@ class ImsSipClient(
                                 log("    ℹ️ P-CSCF 未返回 Security-Server，继续当前外层 ePDG 隧道通道")
                             }
 
-                            val nc = "00000001"
                             val cnonce = UUID.randomUUID().toString().replace("-", "").take(16)
                             val digestResp = computeAkav1Md5Response(
                                 username = impi,
                                 realm = realm,
                                 resBytes = aka.res,
-                                method = "REGISTER",
                                 uri = "sip:$imsDomain",
                                 nonce = nonceB64,
                                 qop = qop,
-                                nc = nc,
                                 cnonce = cnonce
                             )
 
@@ -415,7 +449,7 @@ class ImsSipClient(
                                 append("Digest username=\"$impi\", realm=\"$realm\", nonce=\"$nonceB64\", ")
                                 append("uri=\"sip:$imsDomain\", response=\"$digestResp\", algorithm=$alg")
                                 if (!qop.isNullOrBlank() && qop.contains("auth")) {
-                                    append(", qop=auth, nc=$nc, cnonce=\"$cnonce\"")
+                                    append(", qop=auth, nc=$REGISTER_DIGEST_NC, cnonce=\"$cnonce\"")
                                 }
                                 if (!opaque.isNullOrBlank()) {
                                     append(", opaque=\"$opaque\"")
@@ -425,16 +459,6 @@ class ImsSipClient(
                             continue
                         }
                     }
-                }
-
-                400 -> {
-                    if (includeCountryInPani && !homeIsoCountry.isNullOrBlank()) {
-                        log("⚠️ P-CSCF 返回 400 Bad Request，自动回退为不含 country 的 P-Access-Network-Info 重试...")
-                        includeCountryInPani = false
-                        continue
-                    }
-                    log("❌ REGISTER 返回错误状态: ${resp.startLine}")
-                    return false
                 }
 
                 423 -> {
@@ -448,18 +472,7 @@ class ImsSipClient(
                 }
 
                 else -> {
-                    log("❌ REGISTER 返回错误状态: ${resp.startLine}")
-                    log("    --- 完整响应头 ---")
-                    for ((k, vals) in resp.headers) {
-                        for (v in vals) {
-                            log("    $k: ${maskImsiInText(v)}")
-                        }
-                    }
-                    if (resp.body.isNotEmpty()) {
-                        val bodyText = String(resp.body, Charsets.UTF_8).trim()
-                        log("    --- 响应正文 (${resp.body.size}B) ---")
-                        log("    ${maskImsiInText(bodyText)}")
-                    }
+                    logRegisterError(resp)
                     return false
                 }
             }
@@ -467,6 +480,36 @@ class ImsSipClient(
         return false
     }
 
+    private fun logRegisterError(resp: SipMessage) {
+        log("❌ REGISTER 返回错误状态: ${resp.startLine}")
+        log("    --- 完整响应头 ---")
+        for (name in resp.headers.keys) {
+            for (value in resp.headers.getValue(name)) {
+                log("    $name: ${maskImsiInText(value)}")
+            }
+        }
+        if (resp.body.isNotEmpty()) {
+            val bodyText = String(resp.body, Charsets.UTF_8).trim()
+            log("    --- 响应正文 (${resp.body.size}B) ---")
+            log("    ${maskImsiInText(bodyText)}")
+        }
+    }
+
+    internal fun generateLocallyAdministeredUnicastMac(random: SecureRandom = IkeCrypto.random): String {
+        val bytes = ByteArray(6)
+        random.nextBytes(bytes)
+        bytes[0] = ((bytes[0].toInt() and 0xFE) or 0x02).toByte()
+        return HexUtils.bytesToHex(bytes).lowercase()
+    }
+
+    internal fun buildPaniHeaderValue(): String {
+        val base = "IEEE-802.11;i-wlan-node-id=$wlanNodeId"
+        return if (includePaniCountry && !paniCountryIso.isNullOrBlank()) {
+            "$base;country=$paniCountryIso"
+        } else {
+            base
+        }
+    }
     data class SendSmsResult(
         val accepted: Boolean,
         val lastRpMr: Int = -1,
@@ -506,8 +549,9 @@ class ImsSipClient(
         val myUri = associatedSipUri ?: impu
         var lastRpMr = -1
 
-        for ((idx, pair) in parts.withIndex()) {
-            val (rpMr, rpData) = pair
+        for (idx in parts.indices) {
+            val rpMr = parts[idx].first
+            val rpData = parts[idx].second
             lastRpMr = rpMr
             val cseq = cseqCounter.incrementAndGet()
             val msgBytes = buildSipMessageRequest(
@@ -536,7 +580,24 @@ class ImsSipClient(
         return SendSmsResult(true, lastRpMr = lastRpMr)
     }
 
+    private fun monotonicMs() = clockMs()
+
+    private fun remainingBudget(deadlineMs: Long, limitMs: Long): Long =
+        if (deadlineMs == Long.MAX_VALUE) limitMs else (deadlineMs - monotonicMs()).coerceIn(0L, limitMs)
+
+    private fun updateLease(resp: SipMessage) {
+        val contactExp = resp.header("Contact")?.let { c ->
+            Regex("expires=(\\d+)", RegexOption.IGNORE_CASE).find(c)?.groupValues?.get(1)?.toIntOrNull()
+        }
+        val hdrExp = resp.header("Expires")?.trim()?.toIntOrNull()
+        regExpiresSec = contactExp ?: hdrExp ?: regExpiresSec
+        lastRegSuccessAtMs = monotonicMs()
+    }
+
     private fun onRegisterSuccess(resp: SipMessage) {
+        if (closed.get()) return
+        updateLease(resp)
+        regLostNotified.set(false)
         isRegistered = true
         val assocAll = resp.allHeaders("P-Associated-URI")
             .flatMap { it.split(",") }
@@ -550,12 +611,6 @@ class ImsSipClient(
             .flatMap { it.split(",") }
             .map { it.trim() }
             .filter { it.isNotBlank() }
-
-        val contactExp = resp.header("Contact")?.let { c ->
-            Regex("expires=(\\d+)", RegexOption.IGNORE_CASE).find(c)?.groupValues?.get(1)?.toIntOrNull()
-        }
-        val hdrExp = resp.header("Expires")?.trim()?.toIntOrNull()
-        regExpiresSec = contactExp ?: hdrExp ?: 3600
 
         log("\n🎉🎉🎉 IMS SIP REGISTER 注册成功 (200 OK)！！")
         log("========================================")
@@ -598,43 +653,81 @@ class ImsSipClient(
     }
 
     private fun startPeriodicReRegister() {
-        reRegThread?.interrupt()
-        val intervalMs = maxOf(60L, (regExpiresSec / 2).toLong()) * 1000L
-        reRegThread = Thread({
-            while (!closed.get() && isRegistered) {
+        reRegThread?.takeUnless { it === Thread.currentThread() }?.interrupt()
+        val thread = Thread({
+            val backoffSec = listOf(5L, 15L, 30L)
+            var failures = 0
+            var deadline = lastRegSuccessAtMs + regExpiresSec * 1000L
+            while (!closed.get() && isRegistered && reRegThread === Thread.currentThread()) {
                 try {
-                    Thread.sleep(intervalMs)
-                    if (closed.get() || !isRegistered) break
-                    val auth = lastAuthHeader ?: continue
-                    val cseq = cseqCounter.incrementAndGet()
-                    val req = buildRegisterRequest(cseq, auth, regExpiresSec)
-                    log("🔄 [IMS 保活] 发送定期重注册 REGISTER (CSeq=$cseq)...")
-                    val resp = sendSipAndWait(cseq, req)
-                    if (resp?.statusCode == 200) {
-                        log("✅ [IMS 保活] 重注册成功 (200 OK)")
-                    } else if (resp?.statusCode == 401) {
-                        log("↻ [IMS 保活] 收到 401，重新完整鉴权...")
-                        runRegisterLoop()
-                        return@Thread
+                    val now = monotonicMs()
+                    val delay = if (failures == 0) {
+                        val intervalSec = if (regExpiresSec <= 60) regExpiresSec / 2L else maxOf(60L, regExpiresSec / 2L)
+                        lastRegSuccessAtMs + maxOf(500L, intervalSec * 1000L) - now
+                    } else backoffSec[failures - 1] * 1000L
+                    Thread.sleep(minOf(delay, deadline - now).coerceAtLeast(0L))
+                    if (closed.get() || !isRegistered || reRegThread !== Thread.currentThread()) return@Thread
+                    if (monotonicMs() >= deadline) break
+                    val auth = lastAuthHeader
+                    if (auth == null) {
+                        if (runRegisterLoop(deadline)) return@Thread
                     } else {
-                        log("⚠️ [IMS 保活] 重注册响应: ${resp?.startLine ?: "超时"}")
+                        val cseq = cseqCounter.incrementAndGet()
+                        val req = buildRegisterRequest(cseq, auth, regExpiresSec)
+                        log("🔄 [IMS 保活] 发送定期重注册 REGISTER (CSeq=$cseq)...")
+                        val resp = sendSipAndWait(cseq, req, deadline)
+                        when (resp?.statusCode) {
+                            200 -> {
+                                updateLease(resp)
+                                deadline = lastRegSuccessAtMs + regExpiresSec * 1000L
+                                failures = 0
+                                log("✅ [IMS 保活] 重注册成功 (200 OK)")
+                                continue
+                            }
+                            401 -> {
+                                log("↻ [IMS 保活] 收到 401，重新完整鉴权...")
+                                if (runRegisterLoop(deadline)) return@Thread
+                            }
+                            else -> log("⚠️ [IMS 保活] 重注册响应: ${resp?.startLine ?: "超时"}")
+                        }
                     }
                 } catch (_: InterruptedException) {
-                    break
+                    return@Thread
                 } catch (e: Throwable) {
                     log("⚠️ [IMS 保活] 异常: ${e.message}")
                 }
+                if (++failures > backoffSec.size || monotonicMs() >= deadline) break
+                log("⚠️ [IMS 保活] 第 $failures 次续租失败，${backoffSec[failures - 1]} 秒后重试（不超过剩余租约）")
             }
-        }, "ImsSip-ReReg").apply { isDaemon = true; start() }
+            if (closed.get() || !isRegistered || reRegThread !== Thread.currentThread()) return@Thread
+            if (regLostNotified.compareAndSet(false, true)) {
+                isRegistered = false
+                val cause = if (monotonicMs() >= deadline) "租约到期" else "已达重试上限"
+                val reason = "IMS 重注册连续失败 $failures 次，$cause，注册已失效"
+                log("❌ $reason")
+                if (!closed.get()) onRegistrationLost?.invoke(reason)
+            }
+        }, "ImsSip-ReReg").apply { isDaemon = true }
+        reRegThread = thread
+        thread.start()
     }
 
     /**
      * TCP SIP 流按 \r\n\r\n + Content-Length 精确拆帧
      */
-    private fun handleTcpChunk(conn: EspTunnel.TcpConn, chunk: ByteArray) {
+    internal fun handleTcpChunk(conn: EspTunnel.TcpConn, chunk: ByteArray) {
+        if (closed.get()) return
+        val maxBytes = 256 * 1024
         val buf = tcpRxBuffers.getOrPut(conn) { ByteArrayOutputStream() }
+        fun closeOversized() {
+            log("⚠️ SIP TCP 接收缓存或报文超过 256KB，关闭连接")
+            buf.reset()
+            tcpRxBuffers.remove(conn)
+            conn.close()
+        }
         val completeMessages = mutableListOf<ByteArray>()
         synchronized(buf) {
+            if (chunk.size > maxBytes - buf.size()) return closeOversized()
             buf.write(chunk)
             while (true) {
                 var bytes = buf.toByteArray()
@@ -654,8 +747,12 @@ class ImsSipClient(
                 if (sep < 0) break
 
                 val hdrText = String(bytes, 0, sep, Charsets.UTF_8)
-                val cl = Regex("""(?im)^(?:Content-Length|l)\s*:\s*(\d+)""").find(hdrText)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-                val totalLen = sep + 4 + cl
+                val lengthText = Regex("""(?im)^(?:Content-Length|l)\s*:\s*(\d+)""").find(hdrText)?.groupValues?.get(1)
+                val cl = if (lengthText == null) 0L else lengthText.toLongOrNull() ?: return closeOversized()
+                if (cl > maxBytes) return closeOversized()
+                val frameSize = sep.toLong() + 4L + cl
+                if (frameSize > maxBytes) return closeOversized()
+                val totalLen = frameSize.toInt()
                 if (bytes.size < totalLen) break
 
                 completeMessages.add(bytes.copyOfRange(0, totalLen))
@@ -673,7 +770,7 @@ class ImsSipClient(
     // IMS VoWiFi 语音通话 (INVITE / 183 / PRACK / 180 / 200 / ACK / BYE / CANCEL)
     // =========================================================================
 
-    fun placeCall(destNumber: String, rtpEngineFactory: (localRtpPort: Int) -> RtpAudioEngine): Boolean {
+    fun placeCall(destNumber: String, rtpEngineFactory: (localRtpPort: Int) -> RtpAudioEngine?): Boolean {
         if (!isRegistered) {
             log("❌ IMS 尚未上线，无法拨打电话")
             return false
@@ -682,6 +779,7 @@ class ImsSipClient(
         if (cleanDest.isEmpty()) return false
 
         synchronized(callLock) {
+            if (closed.get()) return false
             if (activeDialog != null) {
                 log("⚠️ 当前已有通话在进行中")
                 return false
@@ -719,10 +817,13 @@ class ImsSipClient(
                 state = CallState.OUTGOING_DIALING,
                 rtpEngine = engine
             )
-            activeDialog = dlg
-
             val offerSdp = SdpCodec.buildOffer(tunnel.localIpText, localRtpPort, tunnel.isIpv6)
             val inviteBytes = buildInviteRequest(dlg, offerSdp)
+            if (closed.get()) {
+                try { engine?.close() } catch (_: Throwable) {}
+                return false
+            }
+            activeDialog = dlg
             log("\n📞 [呼出] 发送 INVITE -> $cleanDest (Call-ID=$callId, localRTP=$localRtpPort)")
             sendSipOneWay(inviteBytes)
             callListener?.onCallStateChanged(dlg.toInfo())
@@ -730,9 +831,10 @@ class ImsSipClient(
         }
     }
 
-    fun answerIncomingCall(rtpEngineFactory: (localRtpPort: Int) -> RtpAudioEngine): Boolean {
+    fun answerIncomingCall(expectedCallId: String? = null, rtpEngineFactory: (localRtpPort: Int) -> RtpAudioEngine?): Boolean {
         synchronized(callLock) {
             val dlg = activeDialog ?: return false
+            if (closed.get() || (expectedCallId != null && dlg.callId != expectedCallId)) return false
             if (dlg.isOutgoing || dlg.state != CallState.INCOMING_RINGING) return false
             val invMsg = dlg.incomingInviteMsg ?: return false
             val remoteOffer = dlg.parsedRemoteOffer
@@ -740,12 +842,12 @@ class ImsSipClient(
             val engine = rtpEngineFactory(dlg.localRtpPort)
             dlg.rtpEngine = engine
 
-            val answerSdp = if (remoteOffer != null && remoteOffer.chosenCodec != null) {
+            val answerSdp = if (remoteOffer?.chosenCodec != null) {
                 val chosen = remoteOffer.chosenCodec
                 dlg.codecName = chosen.type.displayName
                 try {
                     val mediaIp = SdpCodec.resolveMediaAddress(remoteOffer.remoteIp)
-                    engine.startOrUpdate(mediaIp, remoteOffer.remotePort, chosen)
+                    engine?.startOrUpdate(mediaIp, remoteOffer.remotePort, chosen)
                 } catch (e: Throwable) {
                     log("⚠️ 启动来电 RTP 引擎失败: ${e.message}")
                 }
@@ -759,31 +861,66 @@ class ImsSipClient(
             dlg.startedAtMs = System.currentTimeMillis()
 
             log("📞 [接听] 回复来电 200 OK (localRTP=${dlg.localRtpPort}, codec=${dlg.codecName})")
-            sendInviteResponse(
-                req = invMsg,
-                code = 200,
-                reason = "OK",
-                localTag = dlg.localTag,
-                sdpBody = answerSdp,
-                extraHeaders = emptyList(),
-                fromTcpConn = dlg.incomingTcpConn,
-                udpPeerSrcPort = dlg.incomingUdpSrcPort,
-                udpMyDstPort = dlg.incomingUdpDstPort,
-                viaInnerIpsec = dlg.incomingViaInnerIpsec
-            )
+            val ok = buildInviteResponseBytes(invMsg, 200, "OK", dlg.localTag, answerSdp, emptyList())
+            dlg.lastInviteResponse = ok
+            val deadline = monotonicMs() + incomingAckTimeoutMs
+            sendDialogResponse(dlg, ok)
+            scheduleOkRetransmit(dlg, ok, sipTimerT1Ms, deadline)
             callListener?.onCallStateChanged(dlg.toInfo())
             return true
         }
     }
 
-    fun hangupOrRejectCall() {
-        val dlgToClose: CallDialog?
-        synchronized(callLock) {
-            dlgToClose = activeDialog
-            activeDialog = null
-        }
-        val dlg = dlgToClose ?: return
+    private fun sendDialogResponse(dlg: CallDialog, bytes: ByteArray) {
+        sendRawSipResponse(bytes, dlg.incomingTcpConn, dlg.incomingUdpSrcPort, dlg.incomingUdpDstPort, dlg.incomingViaInnerIpsec)
+    }
 
+    private fun scheduleOkRetransmit(dlg: CallDialog, ok: ByteArray, delayMs: Long, deadline: Long) {
+        if (closed.get() || dlg.incomingAckReceived || activeDialog !== dlg) return
+        val nextDelay = minOf(delayMs, (deadline - monotonicMs()).coerceAtLeast(0L))
+        dlg.okRetransmitFuture = scheduler.schedule({
+            synchronized(callLock) {
+                if (closed.get() || dlg.incomingAckReceived || activeDialog !== dlg ||
+                    dlg.state != CallState.ACTIVE) return@synchronized
+                if (monotonicMs() >= deadline) {
+                    log("❌ 来电 200 OK 等待 ACK 超时 (${incomingAckTimeoutMs / 1000}s)，自动终止通话并释放麦克风")
+                    endCallLocked(dlg, "对方未确认接听 (ACK超时)")
+                    return@synchronized
+                }
+                try {
+                    sendDialogResponse(dlg, ok)
+                } catch (e: Exception) {
+                    log("⚠️ 重传来电 200 OK 失败: ${e.message}")
+                }
+                scheduleOkRetransmit(dlg, ok, minOf(delayMs * 2, sipTimerT2Ms), deadline)
+            }
+        }, nextDelay, TimeUnit.MILLISECONDS)
+    }
+
+    private fun stopOkRetransmit(dlg: CallDialog) {
+        dlg.okRetransmitFuture?.cancel(false)
+        dlg.okRetransmitFuture = null
+    }
+
+    fun rejectIncomingCall(expectedCallId: String): Boolean = synchronized(callLock) {
+        val dlg = activeDialog ?: return false
+        if (dlg.callId != expectedCallId || dlg.isOutgoing || dlg.state != CallState.INCOMING_RINGING) return false
+        hangupOrRejectCall(expectedCallId)
+    }
+
+    fun hangupOrRejectCall(expectedCallId: String? = null): Boolean = synchronized(callLock) {
+        val dlg = activeDialog ?: return false
+        if (expectedCallId != null && dlg.callId != expectedCallId) return false
+        endCallLocked(dlg, "已挂断")
+        true
+    }
+
+    private fun endCallLocked(dlg: CallDialog, reason: String, sendSync: Boolean = false) {
+        activeDialog = null
+        stopOkRetransmit(dlg)
+        fun sendCleanup(bytes: ByteArray) {
+            if (sendSync) sendSipOneWayDirect(bytes) else sendSipOneWay(bytes)
+        }
         try {
             when {
                 !dlg.isOutgoing && dlg.state == CallState.INCOMING_RINGING -> {
@@ -795,7 +932,6 @@ class ImsSipClient(
                             reason = "Decline",
                             localTag = dlg.localTag,
                             sdpBody = null,
-                            extraHeaders = emptyList(),
                             fromTcpConn = dlg.incomingTcpConn,
                             udpPeerSrcPort = dlg.incomingUdpSrcPort,
                             udpMyDstPort = dlg.incomingUdpDstPort,
@@ -804,12 +940,24 @@ class ImsSipClient(
                     }
                 }
                 dlg.isOutgoing && (dlg.state == CallState.OUTGOING_DIALING || dlg.state == CallState.OUTGOING_RINGING) -> {
-                    log("📞 [取消呼出] 发送 CANCEL -> ${dlg.peerDisplay}")
-                    sendSipOneWay(buildCancelRequest(dlg))
+                    dlg.cancelling = true
+                    if (!closed.get() && !sendSync) {
+                        cancellingDialogs[dlg.callId] = dlg
+                        scheduler.schedule({ cancellingDialogs.remove(dlg.callId, dlg) }, 15, TimeUnit.SECONDS)
+                    }
+                    if (dlg.provisionalReceived) {
+                        if (!dlg.cancelSent) {
+                            dlg.cancelSent = true
+                            log("📞 [取消呼出] 发送 CANCEL -> ${dlg.peerDisplay}")
+                            sendCleanup(buildCancelRequest(dlg))
+                        }
+                    } else {
+                        log("📞 [取消呼出] 尚未收到 1xx，等待 1xx 后再发 CANCEL 或对迟到 200 OK 补发 ACK+BYE")
+                    }
                 }
                 else -> {
                     log("📞 [挂断] 发送 BYE -> ${dlg.peerDisplay}")
-                    sendSipOneWay(buildInDialogRequest(dlg, "BYE", cseqCounter.incrementAndGet()))
+                    sendCleanup(buildInDialogRequest(dlg, "BYE", cseqCounter.incrementAndGet()))
                 }
             }
         } catch (e: Throwable) {
@@ -817,7 +965,7 @@ class ImsSipClient(
         } finally {
             try { dlg.rtpEngine?.close() } catch (_: Throwable) {}
             callListener?.onCallStateChanged(null)
-            callListener?.onCallEnded("已挂断")
+            callListener?.onCallEnded(reason)
         }
     }
 
@@ -837,16 +985,7 @@ class ImsSipClient(
 
     fun isCallSpeakerOn(): Boolean = activeDialog?.rtpEngine?.isSpeakerphoneOn() == true
 
-    private fun handleCallResponse(msg: SipMessage) {
-        val dlg = activeDialog ?: return
-        val method = msg.cseqMethod()
-        val code = msg.statusCode
-        log("<<< [通话响应] ${msg.startLine} (CSeq=${msg.cseqNum()} $method)")
-
-        if (method != "INVITE") {
-            return // PRACK / BYE / CANCEL 的 200 OK 仅记录即可
-        }
-
+    private fun updateRemoteDialog(dlg: CallDialog, msg: SipMessage) {
         // 更新对话的 remoteTag、Contact 与 Record-Route
         msg.header("To")?.let { toVal ->
             Regex(""";\s*tag=([^;\s]+)""", RegexOption.IGNORE_CASE).find(toVal)?.groupValues?.get(1)?.let {
@@ -864,6 +1003,50 @@ class ImsSipClient(
             // RFC 3261: UAC 的 Route 集合是 Record-Route 的逆序
             dlg.routeSet = rrs.reversed()
         }
+    }
+
+    private fun sendPendingCancel(dlg: CallDialog) {
+        if (!dlg.cancelling || dlg.cancelSent) return
+        dlg.cancelSent = true
+        log("📞 [取消呼出] 发送 CANCEL -> ${dlg.peerDisplay}")
+        sendSipOneWay(buildCancelRequest(dlg))
+    }
+
+    private fun handleCancellingCallResponse(dlg: CallDialog, msg: SipMessage) {
+        if (msg.cseqMethod() != "INVITE" || msg.cseqNum() != dlg.inviteCseq) return
+        updateRemoteDialog(dlg, msg)
+        when {
+            msg.statusCode in 100..199 -> {
+                dlg.provisionalReceived = true
+                sendPendingCancel(dlg)
+            }
+            msg.statusCode == 200 -> {
+                log("📞 [取消呼出] 收到迟到的 200 OK，补发 ACK+BYE")
+                sendSipOneWay(buildAckRequest(dlg, sameBranchAsInvite = false))
+                sendSipOneWay(buildInDialogRequest(dlg, "BYE", cseqCounter.incrementAndGet()))
+                cancellingDialogs.remove(dlg.callId, dlg)
+            }
+            msg.statusCode >= 300 -> {
+                sendSipOneWay(buildAckRequest(dlg, sameBranchAsInvite = true))
+                cancellingDialogs.remove(dlg.callId, dlg)
+            }
+        }
+    }
+
+    private fun handleCallResponse(msg: SipMessage) {
+        val dlg = activeDialog ?: return
+        val method = msg.cseqMethod()
+        val code = msg.statusCode
+        log("<<< [通话响应] ${msg.startLine} (CSeq=${msg.cseqNum()} $method)")
+
+        if (method != "INVITE") {
+            return // PRACK / BYE / CANCEL 的 200 OK 仅记录即可
+        }
+
+        if (!dlg.isOutgoing || msg.cseqNum() != dlg.inviteCseq) return
+        if (code in 100..199 && dlg.state == CallState.ACTIVE) return
+        if (code in 100..199) dlg.provisionalReceived = true
+        updateRemoteDialog(dlg, msg)
 
         // 若响应包含 SDP，尝试解析并启动/更新 RTP 引擎（支持 183 Early Media 彩铃与 200 OK 接通）
         val sdpText = if (msg.body.isNotEmpty() && (msg.header("Content-Type") ?: "").contains("sdp", ignoreCase = true)) {
@@ -915,9 +1098,7 @@ class ImsSipClient(
             if (msg.body.isNotEmpty()) {
                 log("    响应正文: ${maskImsiInText(String(msg.body, Charsets.UTF_8).trim())}")
             }
-            synchronized(callLock) {
-                if (activeDialog?.callId == dlg.callId) activeDialog = null
-            }
+            if (activeDialog === dlg) activeDialog = null
             try { dlg.rtpEngine?.close() } catch (_: Throwable) {}
             callListener?.onCallStateChanged(null)
             callListener?.onCallEnded(reason)
@@ -926,7 +1107,7 @@ class ImsSipClient(
 
     private fun startRtpFromRemoteSdp(dlg: CallDialog, sdpText: String, isEarlyMedia: Boolean) {
         val parsed = SdpCodec.parseRemoteSdp(sdpText)
-        if (parsed == null || parsed.chosenCodec == null) {
+        if (parsed?.chosenCodec == null) {
             log("⚠️ 无法从远端 SDP 解析出支持的语音编码:\n${sdpText.take(300)}")
             return
         }
@@ -953,13 +1134,22 @@ class ImsSipClient(
         viaInnerIpsec: Boolean
     ) {
         synchronized(callLock) {
-            if (activeDialog != null) {
+            if (closed.get()) return
+            val callId = msg.header("Call-ID") ?: UUID.randomUUID().toString()
+            val current = activeDialog
+            if (current != null) {
+                if (!current.isOutgoing && current.callId == callId && current.inviteCseq == msg.cseqNum()) {
+                    val cached = current.lastInviteResponse ?: return
+                    val status = if (current.state == CallState.INCOMING_RINGING) "180 Ringing" else "200 OK"
+                    log("📞 收到重复 INVITE，重发 $status")
+                    sendRawSipResponse(cached, fromTcpConn, udpSrcPort, udpDstPort, viaInnerIpsec)
+                    return
+                }
                 log("📞 收到新来电但当前正忙，回复 486 Busy Here")
                 sendSipResponse(msg, 486, "Busy Here", fromTcpConn, udpSrcPort, udpDstPort, viaInnerIpsec)
                 return
             }
 
-            val callId = msg.header("Call-ID") ?: UUID.randomUUID().toString()
             val fromHdr = msg.header("From") ?: ""
             val paiHdr = msg.header("P-Asserted-Identity")
             val callerDisplay = extractCallerDisplay(paiHdr ?: fromHdr)
@@ -1007,18 +1197,9 @@ class ImsSipClient(
             val extra180 = if (reqHdr.contains("100rel", ignoreCase = true)) {
                 listOf("Require: 100rel", "RSeq: 1")
             } else emptyList()
-            sendInviteResponse(
-                req = msg,
-                code = 180,
-                reason = "Ringing",
-                localTag = localTag,
-                sdpBody = null,
-                extraHeaders = extra180,
-                fromTcpConn = fromTcpConn,
-                udpPeerSrcPort = udpSrcPort,
-                udpMyDstPort = udpDstPort,
-                viaInnerIpsec = viaInnerIpsec
-            )
+            val ringing = buildInviteResponseBytes(msg, 180, "Ringing", localTag, null, extra180)
+            dlg.lastInviteResponse = ringing
+            sendDialogResponse(dlg, ringing)
             callListener?.onCallStateChanged(dlg.toInfo())
         }
     }
@@ -1029,13 +1210,16 @@ class ImsSipClient(
         udpSrcPort: Int,
         udpDstPort: Int,
         viaInnerIpsec: Boolean
-    ) {
+    ): Unit = synchronized(callLock) {
         val method = msg.method.uppercase()
         val callId = msg.header("Call-ID")
-        val dlg = activeDialog
+        val dlg = activeDialog?.takeIf { it.callId == callId }
 
         when (method) {
             "ACK" -> {
+                if (dlg == null || dlg.isOutgoing || dlg.state != CallState.ACTIVE || msg.cseqNum() != dlg.inviteCseq) return@synchronized
+                dlg.incomingAckReceived = true
+                stopOkRetransmit(dlg)
                 log("    ✅ 收到对方 ACK，通话建立完成")
             }
             "PRACK" -> {
@@ -1044,8 +1228,8 @@ class ImsSipClient(
             }
             "UPDATE" -> {
                 val answerSdp = dlg?.lastAnswerSdp
-                if (msg.body.isNotEmpty() && answerSdp != null && dlg != null) {
-                    sendInviteResponse(msg, 200, "OK", dlg.localTag, answerSdp, emptyList(), fromTcpConn, udpSrcPort, udpDstPort, viaInnerIpsec)
+                if (msg.body.isNotEmpty() && answerSdp != null) {
+                    sendInviteResponse(msg, 200, "OK", dlg.localTag, answerSdp, fromTcpConn, udpSrcPort, udpDstPort, viaInnerIpsec)
                 } else {
                     sendSipResponse(msg, 200, "OK", fromTcpConn, udpSrcPort, udpDstPort, viaInnerIpsec)
                 }
@@ -1053,11 +1237,13 @@ class ImsSipClient(
             }
             "CANCEL" -> {
                 sendSipResponse(msg, 200, "OK", fromTcpConn, udpSrcPort, udpDstPort, viaInnerIpsec)
-                if (dlg != null && dlg.callId == callId) {
+                if (dlg != null && !dlg.isOutgoing && dlg.inviteCseq == msg.cseqNum()) {
+                    if (dlg.state != CallState.INCOMING_RINGING) return@synchronized
+                    stopOkRetransmit(dlg)
                     dlg.incomingInviteMsg?.let { inv ->
-                        sendInviteResponse(inv, 487, "Request Terminated", dlg.localTag, null, emptyList(), fromTcpConn, udpSrcPort, udpDstPort, viaInnerIpsec)
+                        sendInviteResponse(inv, 487, "Request Terminated", dlg.localTag, null, fromTcpConn, udpSrcPort, udpDstPort, viaInnerIpsec)
                     }
-                    synchronized(callLock) { activeDialog = null }
+                    activeDialog = null
                     try { dlg.rtpEngine?.close() } catch (_: Throwable) {}
                     log("📞 对方已取消来电 (CANCEL)")
                     callListener?.onCallStateChanged(null)
@@ -1066,8 +1252,9 @@ class ImsSipClient(
             }
             "BYE" -> {
                 sendSipResponse(msg, 200, "OK", fromTcpConn, udpSrcPort, udpDstPort, viaInnerIpsec)
-                if (dlg != null && dlg.callId == callId) {
-                    synchronized(callLock) { activeDialog = null }
+                if (dlg != null) {
+                    stopOkRetransmit(dlg)
+                    activeDialog = null
                     try { dlg.rtpEngine?.close() } catch (_: Throwable) {}
                     log("📞 对方已挂断通话 (BYE)")
                     callListener?.onCallStateChanged(null)
@@ -1103,7 +1290,7 @@ class ImsSipClient(
             sb.append("Proxy-Require: sec-agree\r\n")
             sb.append("Security-Verify: $securityVerifyHeader\r\n")
         }
-        sb.append("P-Access-Network-Info: ${buildPaniHeader()}\r\n")
+        sb.append("P-Access-Network-Info: ${buildPaniHeaderValue()}\r\n")
         sb.append("User-Agent: IM-client/OMA1.0 OpenVoWiFi/1.0\r\n")
         sb.append("Content-Type: application/sdp\r\n")
         sb.append("Content-Length: ${sdpBytes.size}\r\n\r\n")
@@ -1119,10 +1306,12 @@ class ImsSipClient(
         val protoUpper = if (useTcp) "TCP" else "UDP"
         val branch = if (sameBranchAsInvite) dlg.inviteBranch else "z9hG4bK${UUID.randomUUID().toString().replace("-", "").take(12)}"
         val sb = StringBuilder()
-        sb.append("ACK ${dlg.remoteTarget} SIP/2.0\r\n")
+        val target = if (sameBranchAsInvite) dlg.remoteUri else dlg.remoteTarget
+        val routes = if (sameBranchAsInvite) dlg.inviteRoutes else dlg.routeSet
+        sb.append("ACK $target SIP/2.0\r\n")
         sb.append("Via: SIP/2.0/$protoUpper $localHost:$clientPortC;branch=$branch;rport\r\n")
         sb.append("Max-Forwards: 70\r\n")
-        for (r in dlg.routeSet) sb.append("Route: $r\r\n")
+        for (route in routes) sb.append("Route: $route\r\n")
         sb.append("From: <${dlg.localUri}>;tag=${dlg.localTag}\r\n")
         sb.append("To: <${dlg.remoteUri}>${if (dlg.remoteTag.isNotEmpty()) ";tag=${dlg.remoteTag}" else ""}\r\n")
         sb.append("Call-ID: ${dlg.callId}\r\n")
@@ -1140,7 +1329,7 @@ class ImsSipClient(
         sb.append("CANCEL ${dlg.remoteUri} SIP/2.0\r\n")
         sb.append("Via: SIP/2.0/$protoUpper $localHost:$clientPortC;branch=${dlg.inviteBranch};rport\r\n")
         sb.append("Max-Forwards: 70\r\n")
-        for (r in dlg.routeSet) sb.append("Route: $r\r\n")
+        for (route in dlg.inviteRoutes) sb.append("Route: $route\r\n")
         sb.append("From: <${dlg.localUri}>;tag=${dlg.localTag}\r\n")
         sb.append("To: <${dlg.remoteUri}>\r\n")
         sb.append("Call-ID: ${dlg.callId}\r\n")
@@ -1174,7 +1363,7 @@ class ImsSipClient(
             sb.append("Proxy-Require: sec-agree\r\n")
             sb.append("Security-Verify: $securityVerifyHeader\r\n")
         }
-        sb.append("P-Access-Network-Info: ${buildPaniHeader()}\r\n")
+        sb.append("P-Access-Network-Info: ${buildPaniHeaderValue()}\r\n")
         for (h in extraHeaders) sb.append("$h\r\n")
         sb.append("Content-Length: 0\r\n\r\n")
         return sb.toString().toByteArray(Charsets.UTF_8)
@@ -1186,12 +1375,23 @@ class ImsSipClient(
         reason: String,
         localTag: String,
         sdpBody: String?,
-        extraHeaders: List<String>,
         fromTcpConn: EspTunnel.TcpConn?,
         udpPeerSrcPort: Int,
         udpMyDstPort: Int,
         viaInnerIpsec: Boolean
     ) {
+        val bytes = buildInviteResponseBytes(req, code, reason, localTag, sdpBody, emptyList())
+        sendRawSipResponse(bytes, fromTcpConn, udpPeerSrcPort, udpMyDstPort, viaInnerIpsec)
+    }
+
+    private fun buildInviteResponseBytes(
+        req: SipMessage,
+        code: Int,
+        reason: String,
+        localTag: String,
+        sdpBody: String?,
+        extraHeaders: List<String>
+    ): ByteArray {
         val transportParam = if (useTcp) ";transport=tcp" else ""
         val contactPort = if (useSecAgree) clientPortS else clientPortC
         val bodyBytes = sdpBody?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
@@ -1215,29 +1415,63 @@ class ImsSipClient(
         }
         sb.append("Content-Length: ${bodyBytes.size}\r\n\r\n")
 
-        val hdrBytes = sb.toString().toByteArray(Charsets.UTF_8)
-        val full = ByteArray(hdrBytes.size + bodyBytes.size).also {
-            System.arraycopy(hdrBytes, 0, it, 0, hdrBytes.size)
-            if (bodyBytes.isNotEmpty()) System.arraycopy(bodyBytes, 0, it, hdrBytes.size, bodyBytes.size)
-        }
+        return sb.toString().toByteArray(Charsets.UTF_8) + bodyBytes
+    }
+
+    private fun sendRawSipResponse(
+        bytes: ByteArray,
+        fromTcpConn: EspTunnel.TcpConn?,
+        udpPeerSrcPort: Int,
+        udpMyDstPort: Int,
+        viaInnerIpsec: Boolean
+    ) {
         if (fromTcpConn != null && fromTcpConn.connected) {
-            fromTcpConn.sendData(full)
+            fromTcpConn.sendData(bytes)
         } else {
             val sendSrcPort = if (viaInnerIpsec) clientPortS else udpMyDstPort
-            tunnel.sendUdp(sendSrcPort, udpPeerSrcPort, full, viaInnerIpsec)
+            tunnel.sendUdp(sendSrcPort, udpPeerSrcPort, bytes, viaInnerIpsec)
+        }
+    }
+
+    private fun sendSipOneWayDirect(sipBytes: ByteArray) {
+        try {
+            if (useTcp && activeTcpConn?.connected == true) {
+                activeTcpConn?.sendData(sipBytes)
+            } else if (!useTcp) {
+                tunnel.sendUdp(clientPortC, targetPort, sipBytes, useInnerIpsec)
+            }
+        } catch (e: Exception) {
+            log("⚠️ SIP 同步清理发送失败: ${e.message}")
         }
     }
 
     private fun sendSipOneWay(sipBytes: ByteArray) {
-        if (useTcp) {
-            var conn = activeTcpConn
-            if (conn == null || !conn.connected) {
-                conn = tunnel.openTcp(clientPortC, targetPort, useInnerIpsec, timeoutMs = 4000)
-                activeTcpConn = conn
+        if (closed.get()) return
+        try {
+            sipTxExecutor.execute {
+                if (closed.get()) return@execute
+                try {
+                    if (useTcp) {
+                        var conn = activeTcpConn
+                        if (conn == null || !conn.connected) {
+                            conn = tunnel.openTcp(clientPortC, targetPort, useInnerIpsec, timeoutMs = 4000)
+                                ?: error("TCP 建连失败")
+                            activeTcpConn = conn
+                            if (closed.get()) {
+                                conn.close()
+                                return@execute
+                            }
+                        }
+                        conn.sendData(sipBytes)
+                    } else {
+                        tunnel.sendUdp(clientPortC, targetPort, sipBytes, useInnerIpsec)
+                    }
+                } catch (e: Exception) {
+                    log("⚠️ SIP 单向发送失败: ${e.message}")
+                }
             }
-            conn?.sendData(sipBytes)
-        } else {
-            tunnel.sendUdp(clientPortC, targetPort, sipBytes, useInnerIpsec)
+        } catch (e: Exception) {
+            log("⚠️ SIP 单向发送任务提交失败: ${e.message}")
         }
     }
 
@@ -1253,7 +1487,7 @@ class ImsSipClient(
         return cleaned.ifEmpty { hdr.take(24) }
     }
 
-    private fun handleSipPacket(
+    internal fun handleSipPacket(
         payload: ByteArray,
         fromTcpConn: EspTunnel.TcpConn?,
         udpSrcPort: Int,
@@ -1263,10 +1497,17 @@ class ImsSipClient(
         val msg = parseSipMessage(payload) ?: return
         if (msg.isResponse) {
             // 优先匹配当前活跃通话对话的异步响应 (100/180/183/200/4xx-6xx)
-            val dlg = activeDialog
-            if (dlg != null && msg.header("Call-ID") == dlg.callId) {
-                handleCallResponse(msg)
-                return
+            msg.header("Call-ID")?.let { callId ->
+                synchronized(callLock) {
+                    if (activeDialog?.callId == callId) {
+                        handleCallResponse(msg)
+                        return
+                    }
+                    cancellingDialogs[callId]?.let { dlg ->
+                        handleCancellingCallResponse(dlg, msg)
+                        return
+                    }
+                }
             }
             val cseq = msg.cseqNum()
             if (msg.statusCode in 100..199) {
@@ -1344,6 +1585,16 @@ class ImsSipClient(
                 log("❌ 运营商短信发送失败回报 (RP-ERROR, RP-MR=${decoded.rpMsgRef}, cause=${decoded.cause})")
                 onRpDeliveryReport?.invoke(decoded.rpMsgRef, false, decoded.cause)
             }
+            is Sms3gppCodec.DecodedRpMessage.Malformed -> {
+                log("❌ 收到损坏/截短的 SMS-DELIVER，拒收并回复 RP-ERROR (RP-MR=${decoded.rpMsgRef}, cause=${decoded.cause}): ${decoded.reason}")
+                Thread({
+                    try {
+                        sendRpErrorForIncomingSms(msg, decoded.rpMsgRef, decoded.cause)
+                    } catch (e: Throwable) {
+                        log("⚠️ 发送 RP-ERROR 异常: ${e.message}")
+                    }
+                }, "Sms-RpError").start()
+            }
             is Sms3gppCodec.DecodedRpMessage.Unknown -> {
                 log("ℹ️ 收到未知 3GPP RP 报文 (mti=${decoded.mti}): ${decoded.rawHex}")
             }
@@ -1351,22 +1602,29 @@ class ImsSipClient(
     }
 
     private fun sendRpAckForIncomingSms(incomingMsg: SipMessage, rpMsgRef: Int) {
-        val ackBody = Sms3gppCodec.buildRpAck(rpMsgRef)
+        sendRpReply(incomingMsg, rpMsgRef, "RP-ACK", Sms3gppCodec.buildRpAck(rpMsgRef))
+    }
+
+    private fun sendRpErrorForIncomingSms(incomingMsg: SipMessage, rpMsgRef: Int, cause: Int) {
+        sendRpReply(incomingMsg, rpMsgRef, "RP-ERROR", Sms3gppCodec.buildRpError(rpMsgRef, cause))
+    }
+
+    private fun sendRpReply(incomingMsg: SipMessage, rpMsgRef: Int, type: String, body: ByteArray) {
         val pai = incomingMsg.header("P-Asserted-Identity")
         val fromUri = extractUri(pai ?: incomingMsg.header("From") ?: "sip:$imsDomain")
         val myUri = associatedSipUri ?: impu
         val cseq = cseqCounter.incrementAndGet()
-        val ackReq = buildSipMessageRequest(
+        val reply = buildSipMessageRequest(
             requestUri = fromUri,
             fromUri = myUri,
             toUri = fromUri,
             cseq = cseq,
-            body = ackBody,
+            body = body,
             extraHeaders = listOf("In-Reply-To: ${incomingMsg.header("Call-ID") ?: ""}")
         )
-        log("    -> 发送 RP-ACK (RP-MR=$rpMsgRef) 确认收信...")
-        val resp = sendSipAndWait(cseq, ackReq)
-        log("    <- RP-ACK 响应: ${resp?.startLine ?: "超时"}")
+        log("    -> 发送 $type (RP-MR=$rpMsgRef)...")
+        val resp = sendSipAndWait(cseq, reply)
+        log("    <- $type 响应: ${resp?.startLine ?: "超时"}")
     }
 
     private fun sendSipResponse(
@@ -1390,16 +1648,10 @@ class ImsSipClient(
         req.header("CSeq")?.let { sb.append("CSeq: $it\r\n") }
         sb.append("Content-Length: 0\r\n\r\n")
 
-        val respBytes = sb.toString().toByteArray(Charsets.UTF_8)
-        if (fromTcpConn != null && fromTcpConn.connected) {
-            fromTcpConn.sendData(respBytes)
-        } else {
-            val sendSrcPort = if (viaInnerIpsec) clientPortS else udpMyDstPort
-            tunnel.sendUdp(sendSrcPort, udpPeerSrcPort, respBytes, viaInnerIpsec)
-        }
+        sendRawSipResponse(sb.toString().toByteArray(Charsets.UTF_8), fromTcpConn, udpPeerSrcPort, udpMyDstPort, viaInnerIpsec)
     }
 
-    private fun buildRegisterRequest(cseq: Int, authHeader: String, expires: Int): ByteArray {
+    internal fun buildRegisterRequest(cseq: Int, authHeader: String, expires: Int): ByteArray {
         val branch = "z9hG4bK${UUID.randomUUID().toString().replace("-", "").take(12)}"
         val protoUpper = if (useTcp) "TCP" else "UDP"
         val transportParam = if (useTcp) ";transport=tcp" else ""
@@ -1428,7 +1680,7 @@ class ImsSipClient(
             sb.append("Supported: path\r\n")
         }
         sb.append("Authorization: $authHeader\r\n")
-        sb.append("P-Access-Network-Info: ${buildPaniHeader()}\r\n")
+        sb.append("P-Access-Network-Info: ${buildPaniHeaderValue()}\r\n")
         sb.append("User-Agent: IM-client/OMA1.0 OpenVoWiFi/1.0\r\n")
         sb.append("Content-Length: 0\r\n\r\n")
         return sb.toString().toByteArray(Charsets.UTF_8)
@@ -1460,7 +1712,7 @@ class ImsSipClient(
         sb.append("CSeq: $cseq MESSAGE\r\n")
         sb.append("P-Preferred-Identity: <$fromUri>\r\n")
         sb.append("Accept-Contact: *;+g.3gpp.smsip\r\n")
-        sb.append("P-Access-Network-Info: ${buildPaniHeader()}\r\n")
+        sb.append("P-Access-Network-Info: ${buildPaniHeaderValue()}\r\n")
         if (useSecAgree && !securityVerifyHeader.isNullOrBlank()) {
             sb.append("Require: sec-agree\r\n")
             sb.append("Proxy-Require: sec-agree\r\n")
@@ -1479,29 +1731,33 @@ class ImsSipClient(
         }
     }
 
-    private fun sendSipAndWait(cseq: Int, sipBytes: ByteArray): SipMessage? {
+    private fun sendSipAndWait(cseq: Int, sipBytes: ByteArray, deadlineMs: Long = Long.MAX_VALUE): SipMessage? {
         val waiter = PendingWaiter()
         pendingResponses[cseq] = waiter
         try {
             if (useTcp) {
                 var conn = activeTcpConn
                 if (conn == null || !conn.connected) {
-                    conn = tunnel.openTcp(clientPortC, targetPort, useInnerIpsec, timeoutMs = 4000)
+                    val timeout = remainingBudget(deadlineMs, 4000)
+                    if (timeout == 0L) return null
+                    conn = tunnel.openTcp(clientPortC, targetPort, useInnerIpsec, timeoutMs = timeout)
                     activeTcpConn = conn
                 }
                 if (conn == null || !conn.connected) {
                     log("    ❌ TCP 连接 ($clientPortC -> $pcscfHost:$targetPort) 未建立")
                     return null
                 }
+                if (monotonicMs() >= deadlineMs) return null
                 conn.sendData(sipBytes)
-                if (waiter.latch.await(7, TimeUnit.SECONDS)) {
+                if (waiter.latch.await(remainingBudget(deadlineMs, 7000), TimeUnit.MILLISECONDS)) {
                     return waiter.response
                 }
                 return null
             } else {
                 for (retry in 1..3) {
+                    if (monotonicMs() >= deadlineMs) return null
                     tunnel.sendUdp(clientPortC, targetPort, sipBytes, useInnerIpsec)
-                    if (waiter.latch.await(4, TimeUnit.SECONDS)) {
+                    if (waiter.latch.await(remainingBudget(deadlineMs, 4000), TimeUnit.MILLISECONDS)) {
                         return waiter.response
                     }
                     if (retry < 3) log("    ↻ SIP/UDP (CSeq=$cseq) 等待超时，第 $retry 次重传...")
@@ -1597,11 +1853,9 @@ class ImsSipClient(
         username: String,
         realm: String,
         resBytes: ByteArray,
-        method: String,
         uri: String,
         nonce: String,
         qop: String?,
-        nc: String,
         cnonce: String
     ): String {
         val ha1Input = ByteArrayOutputStream().apply {
@@ -1609,9 +1863,9 @@ class ImsSipClient(
             write(resBytes)
         }.toByteArray()
         val ha1 = md5HexLower(ha1Input)
-        val ha2 = md5HexLower("$method:$uri".toByteArray(Charsets.ISO_8859_1))
+        val ha2 = md5HexLower("REGISTER:$uri".toByteArray(Charsets.ISO_8859_1))
         return if (!qop.isNullOrBlank() && qop.contains("auth")) {
-            md5HexLower("$ha1:$nonce:$nc:$cnonce:auth:$ha2".toByteArray(Charsets.ISO_8859_1))
+            md5HexLower("$ha1:$nonce:$REGISTER_DIGEST_NC:$cnonce:auth:$ha2".toByteArray(Charsets.ISO_8859_1))
         } else {
             md5HexLower("$ha1:$nonce:$ha2".toByteArray(Charsets.ISO_8859_1))
         }
@@ -1698,7 +1952,12 @@ class ImsSipClient(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        hangupOrRejectCall()
+        synchronized(callLock) {
+            scheduler.shutdownNow()
+            cancellingDialogs.clear()
+            activeDialog?.let { endCallLocked(it, "已挂断", sendSync = true) }
+        }
+        sipTxExecutor.shutdownNow()
         reRegThread?.interrupt()
         tcpKeepaliveThread?.interrupt()
         if (isRegistered && lastAuthHeader != null) {
@@ -1717,5 +1976,7 @@ class ImsSipClient(
         isRegistered = false
         tunnel.onUdpReceived = null
         tunnel.onTcpStreamData = null
+        tunnel.onTcpClosed = null
+        tcpRxBuffers.clear()
     }
 }
